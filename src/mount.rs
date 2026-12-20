@@ -32,10 +32,19 @@ pub enum Status {
     Connected,
     Retrying(u8),
     Error(String),
+    /// 서버가 응답하지 않아 연결하지 않음(오류가 아님: 다른 장소에 있는 NAS 등)
+    Unreachable,
     /// 해제 중: 대기 중인 업로드가 끝나길 기다리는 중 (남은 개수)
     Closing(usize),
     /// SFTP 서버 지문을 사용자가 확인해야 함
     AwaitingTrust(Vec<(String, String)>), // (유형, 지문)
+}
+
+impl Status {
+    /// 연결을 새로 시작하거나 설정/캐시를 만져도 되는 상태
+    pub fn is_free(&self) -> bool {
+        matches!(self, Status::Idle | Status::Error(_) | Status::Unreachable)
+    }
 }
 
 pub struct MountInfo {
@@ -129,7 +138,7 @@ impl Manager {
                 Status::Connected => 1,
                 Status::Connecting | Status::WaitingNetwork(_) | Status::Retrying(_) | Status::AwaitingTrust(_) | Status::Closing(_) => 2,
                 Status::Error(_) => 3,
-                Status::Idle => 0,
+                Status::Idle | Status::Unreachable => 0,
             };
             r = r.max(s);
         }
@@ -161,10 +170,41 @@ impl Manager {
         std::thread::spawn(move || me.connect_worker(profile, auto, auto));
     }
 
+    /// 서버가 응답하는지 먼저 확인(최대 2초)하고, 응답이 있을 때만 연결한다.
+    /// 응답이 없으면 오류로 만들지 않고 '응답 없음 - 건너뜀' 상태로 둔다. ([모두 연결]/[그룹 연결]용)
+    pub fn connect_checked(self: &Arc<Self>, profile: Profile) {
+        {
+            let mut m = self.mounts.lock().unwrap();
+            let e = m.entry(profile.id.clone()).or_insert_with(|| MountInfo::new(profile.clone()));
+            if matches!(e.status, Status::Connecting | Status::WaitingNetwork(_) | Status::Connected | Status::Closing(_)) {
+                return;
+            }
+            e.profile = profile.clone();
+            e.want = true;
+            e.retries = 0;
+            e.next_retry = None;
+            e.status = Status::Connecting;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if !profile.host.trim().is_empty() && !host_reachable(&profile) {
+                me.log(format!("[{}] 서버가 응답하지 않아 건너뜁니다.", profile.name));
+                if let Some(i) = me.mounts.lock().unwrap().get_mut(&profile.id) {
+                    if i.want {
+                        i.want = false;
+                        i.status = Status::Unreachable;
+                    }
+                }
+                return;
+            }
+            me.connect_worker(profile, false, false);
+        });
+    }
+
     /// `wait_net`: 시작할 때 자동 연결이면 먼저 NAS 가 응답할 때까지 기다린다
     fn connect_worker(self: &Arc<Self>, p: Profile, is_retry: bool, wait_net: bool) {
         if wait_net && !self.wait_for_network(&p) {
-            return; // 기다리는 중에 사용자가 해제함
+            return; // 사용자가 해제했거나, 서버가 응답하지 않아 연결하지 않음
         }
         self.log(format!("[{}] 연결 시도 ({})", p.name, p.protocol.label()));
         let result = self.do_connect(&p);
@@ -214,13 +254,17 @@ impl Manager {
     }
 
     /// NAS 가 응답할 때까지 최대 NET_WAIT_SECS 초 기다린다. 이미 응답하면 바로 돌아온다.
-    /// 기다리는 중 사용자가 해제하면 false. 시간이 지나도 응답이 없으면 true(이후 일반 재시도 흐름).
+    /// 기다리는 중 사용자가 해제하거나, 시간이 지나도 응답이 없으면 false(응답 없음 상태로 멈춤).
     fn wait_for_network(&self, p: &Profile) -> bool {
+        self.wait_for_network_secs(p, NET_WAIT_SECS)
+    }
+
+    fn wait_for_network_secs(&self, p: &Profile, secs: u32) -> bool {
         if p.host.trim().is_empty() {
             self.set_status_if_wanted(&p.id, Status::Connecting);
             return true;
         }
-        let deadline = Instant::now() + Duration::from_secs(NET_WAIT_SECS as u64);
+        let deadline = Instant::now() + Duration::from_secs(secs as u64);
         let mut logged = false;
         loop {
             if !self.is_wanted(&p.id) {
@@ -235,9 +279,15 @@ impl Manager {
             }
             let left = deadline.saturating_duration_since(Instant::now()).as_secs() as u32;
             if left == 0 {
-                self.log(format!("[{}] {}초 동안 NAS 응답이 없어 그대로 연결을 시도합니다.", p.name, NET_WAIT_SECS));
-                self.set_status_if_wanted(&p.id, Status::Connecting);
-                return true;
+                // 오류로 만들지 않는다: 집/회사처럼 장소에 따라 접속이 안 되는 NAS 일 수 있다
+                self.log(format!("[{}] {}초 동안 서버 응답이 없어 연결하지 않습니다.", p.name, secs));
+                if let Some(i) = self.mounts.lock().unwrap().get_mut(&p.id) {
+                    if i.want {
+                        i.want = false;
+                        i.status = Status::Unreachable;
+                    }
+                }
+                return false;
             }
             if !logged {
                 self.log(format!("[{}] NAS 응답을 기다리는 중 (최대 {}초)", p.name, NET_WAIT_SECS));
@@ -914,6 +964,51 @@ mod tests {
         m.mounts.lock().unwrap().get_mut(&p.id).unwrap().status = Status::Idle;
         assert!(!m.wait_for_network(&p));
         assert_eq!(m.status_of(&p.id).0, Status::Idle);
+    }
+
+    #[test]
+    fn wait_timeout_stops_quietly_as_unreachable_without_retry() {
+        // 닫힌 포트(응답 없음)
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let mut p = Profile::default();
+        p.protocol = Protocol::WebDav;
+        p.host = "127.0.0.1".into();
+        p.port = port;
+        let m = Manager::new();
+        let mut info = MountInfo::new(p.clone());
+        info.want = true;
+        info.status = Status::WaitingNetwork(1);
+        m.mounts.lock().unwrap().insert(p.id.clone(), info);
+        assert!(!m.wait_for_network_secs(&p, 1));
+        assert_eq!(m.status_of(&p.id).0, Status::Unreachable);
+        let g = m.mounts.lock().unwrap();
+        assert!(!g[&p.id].want && g[&p.id].next_retry.is_none(), "재시도 예약 없음");
+        assert!(Status::Unreachable.is_free());
+    }
+
+    #[test]
+    fn connect_checked_skips_unreachable_without_error() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let mut p = Profile::default();
+        p.protocol = Protocol::WebDav;
+        p.host = "127.0.0.1".into();
+        p.port = port;
+        let m = Manager::new();
+        m.connect_checked(p.clone());
+        let t0 = Instant::now();
+        loop {
+            let st = m.status_of(&p.id).0;
+            if st == Status::Unreachable {
+                break;
+            }
+            assert!(!matches!(st, Status::Error(_)), "오류가 되면 안 됨: {st:?}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "시간 초과: {st:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

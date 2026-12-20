@@ -61,17 +61,36 @@ pub struct App {
     show_cache: bool,
     /// 설정 팝업(선택된 프로필 편집)
     show_settings: bool,
-    /// 카드 순서를 끌어서 바꾸는 중인 프로필 위치
-    drag_from: Option<usize>,
+    /// 끌어서 순서를 바꾸는 중인 카드/그룹
+    drag: Option<DragItem>,
     cache_rows: Vec<(String, CacheInfo)>,
     confirm_clear: Option<(String, CacheInfo)>,
     ctx: egui::Context,
 }
 
-/// 끌어서 놓을 때: `ins`는 원래 목록에서 '이 카드 앞에 끼워 넣기' 위치(0..=개수).
-/// 항목을 먼저 뺀 뒤 넣으므로 아래로 옮길 때는 한 칸 보정한다.
-fn drop_index(from: usize, ins: usize) -> usize {
-    if ins > from { ins - 1 } else { ins }
+
+/// 끌고 있는 대상
+#[derive(Clone, PartialEq)]
+enum DragItem {
+    Card(String),
+    Group(String),
+}
+
+/// 목록 화면에서 사용자가 한 동작(그린 뒤에 한꺼번에 처리)
+#[derive(Default)]
+struct ListActions {
+    add: bool,
+    connect: Option<usize>,
+    disconnect: Option<String>,
+    settings: Option<usize>,
+    /// [모두 연결]/[그룹 연결]: 서버가 응답하는 것만 연결할 프로필 위치
+    connect_checked: Vec<usize>,
+    disconnect_ids: Vec<String>,
+    move_card: Option<(String, usize)>,
+    move_group: Option<(String, usize)>,
+    toggle_group: Option<String>,
+    drag_started: Option<DragItem>,
+    drag_stopped: bool,
 }
 
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -123,7 +142,7 @@ impl App {
             delete_info: CacheInfo::default(),
             show_cache: false,
             show_settings: false,
-            drag_from: None,
+            drag: None,
             cache_rows: vec![],
             confirm_clear: None,
             ctx,
@@ -161,6 +180,8 @@ impl App {
     /// 설정 팝업의 편집 내용을 실제 설정과 자격 증명 관리자에 반영
     fn apply_draft(&mut self) {
         let Some(d) = self.draft.take() else { return };
+        let mut d = d;
+        d.p.group = d.p.group.trim().to_string();
         let id = d.p.id.clone();
         if !d.pw.is_empty() {
             if let Err(e) = creds::set(&creds::pw_key(&id), &d.pw) {
@@ -232,6 +253,7 @@ impl App {
         match s {
             Status::Connected => GREEN,
             Status::Connecting | Status::WaitingNetwork(_) | Status::Retrying(_) | Status::AwaitingTrust(_) | Status::Closing(_) => YELLOW,
+            Status::Unreachable => GRAY,
             Status::Error(_) => RED,
             Status::Idle => GRAY,
         }
@@ -241,6 +263,7 @@ impl App {
         match s {
             Status::Idle => "연결 안 됨".into(),
             Status::Connecting => "연결 중...".into(),
+            Status::Unreachable => "서버 응답 없음 - 연결하지 않음".into(),
             Status::WaitingNetwork(n) => format!("네트워크(NAS) 응답 대기 중... (최대 {}분 {:02}초 남음)", n / 60, n % 60),
             Status::Connected => format!("연결됨 ({}:)", drive.unwrap_or('?')),
             Status::Retrying(n) => format!("연결이 끊겨 재시도 대기 중 ({n}/3)"),
@@ -303,7 +326,7 @@ impl App {
                 if self.rclone_ok && ui.button("rclone 업데이트 확인").clicked() {
                     let installed = self.rclone_ver.clone();
                     let any_active = self.cfg.profiles.iter().any(|p| {
-                        p.protocol != Protocol::Smb && !matches!(self.mgr.status_of(&p.id).0, Status::Idle | Status::Error(_))
+                        p.protocol != Protocol::Smb && !self.mgr.status_of(&p.id).0.is_free()
                     });
                     let task = self.task.clone();
                     if any_active {
@@ -354,6 +377,7 @@ impl App {
         let mut changed = false;
         // 다른 프로필이 이미 지정한 드라이브 문자 -> 그 프로필 이름
         let taken = self.taken_drives(&id);
+        let groups = config::group_names(&self.cfg.profiles);
 
         {
             let p = &mut d.p;
@@ -361,6 +385,26 @@ impl App {
                 egui::Grid::new("form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("이름");
                     changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(280.0)).changed();
+                    ui.end_row();
+
+                    ui.label("그룹");
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut p.group).hint_text("예: 회사, 집 (비우면 그룹 없음)").desired_width(200.0)).changed();
+                        egui::ComboBox::from_id_salt("grp").selected_text("목록").width(70.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(p.group.trim().is_empty(), "(그룹 없음)").clicked() {
+                                p.group.clear();
+                                changed = true;
+                                ui.close();
+                            }
+                            for g in &groups {
+                                if ui.selectable_label(p.group.trim() == g, g).clicked() {
+                                    p.group = g.clone();
+                                    changed = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
                     ui.end_row();
 
                     ui.label("프로토콜");
@@ -594,22 +638,256 @@ impl App {
         }
     }
 
-    /// `from` 위치의 프로필을 `to` 위치(이동 후의 최종 위치)로 옮긴다. 선택된 프로필도 따라간다.
-    fn move_profile(&mut self, from: usize, to: usize) {
-        let n = self.cfg.profiles.len();
-        if from < n && to < n && from != to {
-            let sel_id = self.sel.and_then(|i| self.cfg.profiles.get(i)).map(|p| p.id.clone());
-            let p = self.cfg.profiles.remove(from);
-            self.cfg.profiles.insert(to, p);
-            self.sel = sel_id.and_then(|id| self.cfg.profiles.iter().position(|q| q.id == id));
+    // -------------------------------------------------------------- 프로필 목록
+    /// 끌어서 순서를 바꾸는 손잡이(줄 3개)
+    fn drag_handle(ui: &mut egui::Ui, height: f32, active: bool) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, height), egui::Sense::drag());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("끌어서 순서 바꾸기");
+        let col = if active || resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+        for k in -1..=1 {
+            let y = rect.center().y + k as f32 * 6.0;
+            ui.painter().line_segment([egui::pos2(rect.left() + 5.0, y), egui::pos2(rect.right() - 5.0, y)], egui::Stroke::new(2.0, col));
+        }
+        resp
+    }
+
+    /// 접속 프로필 목록(그룹별 제목 + 카드). 사용자의 동작은 돌려주고, 처리는 handle_list_actions 가 한다.
+    fn ui_profiles(&mut self, ui: &mut egui::Ui) -> ListActions {
+        let mut a = ListActions::default();
+        let drag_now = self.drag.clone();
+        let statuses: Vec<(Status, Option<char>)> = self.cfg.profiles.iter().map(|p| self.mgr.status_of(&p.id)).collect();
+        let is_active = |s: &Status| !s.is_free() && !matches!(s, Status::Closing(_));
+        let any_free = statuses.iter().any(|(s, _)| s.is_free());
+        let any_active = statuses.iter().any(|(s, _)| is_active(s));
+        let secs = config::sections(&self.cfg.profiles);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("접속 프로필").strong().size(16.0));
+            if ui.button("+ 추가").clicked() {
+                a.add = true;
+            }
+            ui.separator();
+            if ui.add_enabled(any_free, egui::Button::new("모두 연결")).on_hover_text("서버가 응답하는 프로필만 연결합니다. 응답이 없으면 건너뜁니다.").clicked() {
+                a.connect_checked = (0..self.cfg.profiles.len()).filter(|&i| statuses[i].0.is_free()).collect();
+            }
+            if ui.add_enabled(any_active, egui::Button::new("모두 해제")).on_hover_text("연결된 프로필을 모두 해제합니다 (업로드가 남아 있으면 끝날 때까지 기다립니다)").clicked() {
+                a.disconnect_ids = (0..self.cfg.profiles.len()).filter(|&i| is_active(&statuses[i].0)).map(|i| self.cfg.profiles[i].id.clone()).collect();
+            }
+        });
+        ui.separator();
+        if self.cfg.profiles.is_empty() {
+            ui.add_space(30.0);
+            ui.label("위의 [+ 추가]를 눌러 NAS 접속 프로필을 만드세요.");
+        }
+
+        let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new(); // (묶음 번호, 카드 영역)
+        let mut group_rects: Vec<(String, egui::Rect)> = Vec::new(); // 이름 있는 그룹의 제목~마지막 카드 영역
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (si, sec) in secs.iter().enumerate() {
+                if sec.idxs.is_empty() {
+                    continue;
+                }
+                let named = si > 0;
+                let collapsed = named && self.cfg.collapsed_groups.contains(&sec.group);
+                let mut block: Option<egui::Rect> = None;
+                if named {
+                    let members_free = sec.idxs.iter().any(|&i| statuses[i].0.is_free());
+                    let members_active = sec.idxs.iter().any(|&i| is_active(&statuses[i].0));
+                    let head = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // 접기/펴기 삼각형
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 24.0), egui::Sense::click());
+                        let c = r.center();
+                        let col = ui.visuals().strong_text_color();
+                        let pts = if collapsed {
+                            vec![egui::pos2(c.x - 3.0, c.y - 6.0), egui::pos2(c.x - 3.0, c.y + 6.0), egui::pos2(c.x + 5.0, c.y)]
+                        } else {
+                            vec![egui::pos2(c.x - 6.0, c.y - 3.0), egui::pos2(c.x + 6.0, c.y - 3.0), egui::pos2(c.x, c.y + 5.0)]
+                        };
+                        ui.painter().add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            a.toggle_group = Some(sec.group.clone());
+                        }
+                        ui.label(RichText::new(format!("{}  ({})", sec.group, sec.idxs.len())).strong().size(15.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let h = Self::drag_handle(ui, 28.0, drag_now == Some(DragItem::Group(sec.group.clone())));
+                            if h.drag_started() {
+                                a.drag_started = Some(DragItem::Group(sec.group.clone()));
+                            }
+                            if h.drag_stopped() {
+                                a.drag_stopped = true;
+                            }
+                            if ui.add_enabled(members_active, egui::Button::new("그룹 해제")).clicked() {
+                                a.disconnect_ids = sec.idxs.iter().filter(|&&i| is_active(&statuses[i].0)).map(|&i| self.cfg.profiles[i].id.clone()).collect();
+                            }
+                            if ui.add_enabled(members_free, egui::Button::new("그룹 연결")).on_hover_text("서버가 응답하는 프로필만 연결합니다. 응답이 없으면 건너뜁니다.").clicked() {
+                                a.connect_checked = sec.idxs.iter().copied().filter(|&i| statuses[i].0.is_free()).collect();
+                            }
+                        });
+                    });
+                    block = Some(head.response.rect);
+                }
+                if !collapsed {
+                    for &i in &sec.idxs {
+                        let p = &self.cfg.profiles[i];
+                        let (st, d) = &statuses[i];
+                        let (st, d) = (st.clone(), *d);
+                        let card = ui.horizontal(|ui| {
+                            if named {
+                                ui.add_space(18.0);
+                            }
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("●").color(Self::status_color(&st)).size(18.0));
+                                    ui.vertical(|ui| {
+                                        let name = if p.name.is_empty() { "(이름 없음)" } else { &p.name };
+                                        ui.label(RichText::new(format!("{name}  [{}]", p.protocol.label())).strong().size(15.0));
+                                        ui.label(RichText::new(Self::status_text(&st, d)).weak());
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let h = Self::drag_handle(ui, 40.0, drag_now == Some(DragItem::Card(p.id.clone())));
+                                        if h.drag_started() {
+                                            a.drag_started = Some(DragItem::Card(p.id.clone()));
+                                        }
+                                        if h.drag_stopped() {
+                                            a.drag_stopped = true;
+                                        }
+                                        if ui.button("설정").clicked() {
+                                            a.settings = Some(i);
+                                        }
+                                        match &st {
+                                            Status::Closing(_) => {
+                                                ui.add_enabled(false, egui::Button::new("해제 중..."));
+                                                ui.spinner();
+                                            }
+                                            Status::Connected | Status::Retrying(_) | Status::Connecting | Status::WaitingNetwork(_) | Status::AwaitingTrust(_) => {
+                                                if ui.add(egui::Button::new(RichText::new("연결 해제").strong())).clicked() {
+                                                    a.disconnect = Some(p.id.clone());
+                                                }
+                                                if matches!(st, Status::Connecting | Status::WaitingNetwork(_)) {
+                                                    ui.spinner();
+                                                }
+                                            }
+                                            _ => {
+                                                if ui.add(egui::Button::new(RichText::new("연결").strong())).clicked() {
+                                                    a.connect = Some(i);
+                                                }
+                                            }
+                                        }
+                                        if let (Status::Connected, Some(d)) = (&st, d) {
+                                            if ui.button("탐색기에서 열기").clicked() {
+                                                let _ = std::process::Command::new("explorer.exe").arg(format!("{d}:\\")).spawn();
+                                            }
+                                        }
+                                    });
+                                });
+                                if let Status::Error(e) = &st {
+                                    ui.colored_label(RED, e);
+                                }
+                            });
+                        });
+                        let r = card.response.rect;
+                        card_rects.push((si, r));
+                        block = Some(block.map(|b| b.union(r)).unwrap_or(r));
+                    }
+                }
+                if named {
+                    if let Some(b) = block {
+                        group_rects.push((sec.group.clone(), b));
+                    }
+                }
+            }
+        });
+
+        // 끄는 동안: 놓을 위치에 줄을 그리고, 놓으면 이동 (카드는 같은 그룹 안에서, 그룹은 그룹끼리)
+        if let Some(item) = drag_now.clone().or(a.drag_started.clone()) {
+            if let Some(ptr) = ui.ctx().pointer_latest_pos() {
+                let rects: Vec<egui::Rect> = match &item {
+                    DragItem::Card(id) => {
+                        let sec = secs.iter().position(|s| s.idxs.iter().any(|&i| self.cfg.profiles[i].id == *id));
+                        card_rects.iter().filter(|(si, _)| Some(*si) == sec).map(|(_, r)| *r).collect()
+                    }
+                    DragItem::Group(_) => group_rects.iter().map(|(_, r)| *r).collect(),
+                };
+                if !rects.is_empty() {
+                    let ins = rects.iter().filter(|r| r.center().y < ptr.y).count();
+                    let line_y = if ins == 0 { rects[0].top() - 3.0 } else { rects[ins - 1].bottom() + 3.0 };
+                    ui.painter().line_segment(
+                        [egui::pos2(rects[0].left(), line_y), egui::pos2(rects[0].right(), line_y)],
+                        egui::Stroke::new(3.0, egui::Color32::from_rgb(70, 140, 255)),
+                    );
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                    if a.drag_stopped {
+                        match item {
+                            DragItem::Card(id) => a.move_card = Some((id, ins)),
+                            DragItem::Group(g) => a.move_group = Some((g, ins)),
+                        }
+                    }
+                }
+            }
+        }
+        a
+    }
+
+    fn handle_list_actions(&mut self, a: ListActions) {
+        if a.drag_started.is_some() {
+            self.drag = a.drag_started.clone();
+        }
+        if a.drag_stopped {
+            self.drag = None;
+        }
+        if let Some((id, ins)) = &a.move_card {
+            config::reorder_in_group(&mut self.cfg.profiles, id, *ins);
             self.save();
+        }
+        if let Some((g, ins)) = &a.move_group {
+            config::reorder_groups(&mut self.cfg.profiles, g, *ins);
+            self.save();
+        }
+        if let Some(g) = &a.toggle_group {
+            if let Some(pos) = self.cfg.collapsed_groups.iter().position(|x| x == g) {
+                self.cfg.collapsed_groups.remove(pos);
+            } else {
+                self.cfg.collapsed_groups.push(g.clone());
+            }
+            self.save();
+        }
+        if a.add {
+            self.draft = Some(Draft::new(Profile::default(), true));
+            self.show_settings = true;
+            self.confirm_discard = false;
+        }
+        if let Some(i) = a.settings {
+            if let Some(p) = self.cfg.profiles.get(i).cloned() {
+                self.draft = Some(Draft::new(p, false));
+                self.cred_cache = None;
+                self.show_settings = true;
+                self.confirm_discard = false;
+            }
+        }
+        if let Some(i) = a.connect {
+            if let Some(p) = self.cfg.profiles.get(i).cloned() {
+                self.mgr.connect(p, false);
+            }
+        }
+        if let Some(id) = &a.disconnect {
+            self.mgr.disconnect(id);
+        }
+        for i in &a.connect_checked {
+            if let Some(p) = self.cfg.profiles.get(*i).cloned() {
+                self.mgr.connect_checked(p);
+            }
+        }
+        for id in &a.disconnect_ids {
+            self.mgr.disconnect(id);
         }
     }
 
     // -------------------------------------------------------------- 캐시 관리
     /// 연결 중/재시도/해제 중이면 캐시를 건드리면 안 된다
     fn is_locked(s: &Status) -> bool {
-        !matches!(s, Status::Idle | Status::Error(_))
+        !s.is_free()
     }
 
     fn refresh_cache_rows(&mut self) {
@@ -807,179 +1085,14 @@ impl eframe::App for App {
             ui.add_space(3.0);
         });
 
-        let mut act_add = false;
-        let mut act_connect: Option<usize> = None;
-        let mut act_disconnect: Option<String> = None;
-        let mut act_settings: Option<usize> = None;
-        let mut act_move: Option<(usize, usize)> = None;
-        let mut drag_started: Option<usize> = None;
-        let mut drag_stopped = false;
-        let mut card_rects: Vec<egui::Rect> = Vec::new();
-        let drag_now = self.drag_from;
-        let mut act_connect_all = false;
-        let mut act_disconnect_all = false;
-        let (any_idle, any_active) = {
-            let mut idle = false;
-            let mut active = false;
-            for p in &self.cfg.profiles {
-                match self.mgr.status_of(&p.id).0 {
-                    Status::Idle | Status::Error(_) => idle = true,
-                    Status::Closing(_) => {}
-                    _ => active = true,
-                }
-            }
-            (idle, active)
-        };
         let modal_open = self.show_settings;
+        let mut actions = ListActions::default();
         egui::CentralPanel::default().show(ui, |ui| {
-          ui.add_enabled_ui(!modal_open, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("접속 프로필").strong().size(16.0));
-                if ui.button("+ 추가").clicked() {
-                    act_add = true;
-                }
-                ui.separator();
-                if ui.add_enabled(any_idle, egui::Button::new("모두 연결")).on_hover_text("연결이 안 된 프로필을 모두 연결합니다").clicked() {
-                    act_connect_all = true;
-                }
-                if ui.add_enabled(any_active, egui::Button::new("모두 해제")).on_hover_text("연결된 프로필을 모두 해제합니다 (업로드가 남아 있으면 끝날 때까지 기다립니다)").clicked() {
-                    act_disconnect_all = true;
-                }
+            ui.add_enabled_ui(!modal_open, |ui| {
+                actions = self.ui_profiles(ui);
             });
-            ui.separator();
-            if self.cfg.profiles.is_empty() {
-                ui.add_space(30.0);
-                ui.label("위의 [+ 추가]를 눌러 NAS 접속 프로필을 만드세요.");
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (i, p) in self.cfg.profiles.iter().enumerate() {
-                    let (st, d) = self.mgr.status_of(&p.id);
-                    let card = egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").color(Self::status_color(&st)).size(18.0));
-                            ui.vertical(|ui| {
-                                let name = if p.name.is_empty() { "(이름 없음)" } else { &p.name };
-                                ui.label(RichText::new(format!("{name}  [{}]", p.protocol.label())).strong().size(15.0));
-                                ui.label(RichText::new(Self::status_text(&st, d)).weak());
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // 끌어서 순서 바꾸기 손잡이 (줄 3개)
-                                let (hrect, hresp) = ui.allocate_exact_size(egui::vec2(26.0, 40.0), egui::Sense::drag());
-                                let hresp = hresp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("끌어서 순서 바꾸기");
-                                let active = hresp.hovered() || drag_now == Some(i);
-                                let col = if active { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
-                                for k in -1..=1 {
-                                    let y = hrect.center().y + k as f32 * 6.0;
-                                    ui.painter().line_segment([egui::pos2(hrect.left() + 5.0, y), egui::pos2(hrect.right() - 5.0, y)], egui::Stroke::new(2.0, col));
-                                }
-                                if hresp.drag_started() {
-                                    drag_started = Some(i);
-                                }
-                                if hresp.drag_stopped() {
-                                    drag_stopped = true;
-                                }
-                                if ui.button("설정").clicked() {
-                                    act_settings = Some(i);
-                                }
-                                match &st {
-                                    Status::Closing(_) => {
-                                        ui.add_enabled(false, egui::Button::new("해제 중..."));
-                                        ui.spinner();
-                                    }
-                                    Status::Connected | Status::Retrying(_) | Status::Connecting | Status::WaitingNetwork(_) | Status::AwaitingTrust(_) => {
-                                        if ui.add(egui::Button::new(RichText::new("연결 해제").strong())).clicked() {
-                                            act_disconnect = Some(p.id.clone());
-                                        }
-                                        if matches!(st, Status::Connecting | Status::WaitingNetwork(_)) {
-                                            ui.spinner();
-                                        }
-                                    }
-                                    _ => {
-                                        if ui.add(egui::Button::new(RichText::new("연결").strong())).clicked() {
-                                            act_connect = Some(i);
-                                        }
-                                    }
-                                }
-                                if let (Status::Connected, Some(d)) = (&st, d) {
-                                    if ui.button("탐색기에서 열기").clicked() {
-                                        let _ = std::process::Command::new("explorer.exe").arg(format!("{d}:\\")).spawn();
-                                    }
-                                }
-                            });
-                        });
-                        if let Status::Error(e) = &st {
-                            ui.colored_label(RED, e);
-                        }
-                    });
-                    card_rects.push(card.response.rect);
-                }
-            });
-
-            // 끄는 동안: 놓을 위치에 줄을 그리고, 놓으면 이동
-            if let Some(from) = drag_now.or(drag_started) {
-                if let (Some(ptr), false) = (ui.ctx().pointer_latest_pos(), card_rects.is_empty()) {
-                    // 삽입 위치(원래 목록 기준): 포인터보다 위에 중심이 있는 카드 수
-                    let ins = card_rects.iter().filter(|r| r.center().y < ptr.y).count();
-                    let line_y = if ins == 0 { card_rects[0].top() - 3.0 } else { card_rects[ins - 1].bottom() + 3.0 };
-                    let x0 = card_rects[0].left();
-                    let x1 = card_rects[0].right();
-                    ui.painter().line_segment([egui::pos2(x0, line_y), egui::pos2(x1, line_y)], egui::Stroke::new(3.0, egui::Color32::from_rgb(70, 140, 255)));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    ui.ctx().request_repaint();
-                    if drag_stopped {
-                        let to = drop_index(from, ins);
-                        act_move = Some((from, to));
-                    }
-                }
-            }
-          });
         });
-        if drag_started.is_some() {
-            self.drag_from = drag_started;
-        }
-        if drag_stopped {
-            self.drag_from = None;
-        }
-
-        if let Some((a, b)) = act_move {
-            self.move_profile(a, b);
-        }
-        if act_add {
-            self.draft = Some(Draft::new(Profile::default(), true));
-            self.show_settings = true;
-            self.confirm_discard = false;
-        }
-        if let Some(i) = act_settings {
-            if let Some(p) = self.cfg.profiles.get(i).cloned() {
-                self.draft = Some(Draft::new(p, false));
-                self.cred_cache = None;
-                self.show_settings = true;
-                self.confirm_discard = false;
-            }
-        }
-        if let Some(i) = act_connect {
-            if let Some(p) = self.cfg.profiles.get(i).cloned() {
-                self.mgr.connect(p, false);
-            }
-        }
-        if let Some(id) = act_disconnect {
-            self.mgr.disconnect(&id);
-        }
-        if act_connect_all {
-            for p in self.cfg.profiles.clone() {
-                if matches!(self.mgr.status_of(&p.id).0, Status::Idle | Status::Error(_)) {
-                    self.mgr.connect(p, false);
-                }
-            }
-        }
-        if act_disconnect_all {
-            for p in self.cfg.profiles.clone() {
-                if !matches!(self.mgr.status_of(&p.id).0, Status::Idle | Status::Error(_) | Status::Closing(_)) {
-                    self.mgr.disconnect(&p.id);
-                }
-            }
-        }
+        self.handle_list_actions(actions);
 
         // 설정 팝업 (편집 내용은 [적용]을 눌러야 저장된다)
         if self.show_settings {
@@ -1116,6 +1229,7 @@ fn set_autostart(on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::drop_index;
 
     /// 환경 변수(데이터 폴더)를 바꾸는 테스트들이 동시에 돌지 않도록 한다
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1198,14 +1312,25 @@ mod tests {
             p.drive = d.into();
             app.cfg.profiles.push(p);
         }
-        app.sel = Some(1);
-        app.move_profile(1, 0);
-        let names: Vec<_> = app.cfg.profiles.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["B", "A", "C"]);
-        assert_eq!(app.sel, Some(0), "선택도 따라 이동");
-        app.move_profile(0, 9); // 범위 밖은 무시
-        app.move_profile(2, 2);
-        assert_eq!(app.cfg.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A", "C"]);
+        // 그룹이 섞인 목록(접힌 그룹 포함)을 그려도 패닉이 없고, 동작이 올바르게 처리된다
+        app.cfg.profiles[0].group = "회사".into();
+        app.cfg.profiles[1].group = "집".into();
+        app.cfg.profiles[2].group = "회사".into();
+        app.cfg.collapsed_groups = vec!["집".into()];
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = app.ui_profiles(ui);
+            });
+        }
+        let id_c = app.cfg.profiles[2].id.clone();
+        app.handle_list_actions(ListActions { move_card: Some((id_c, 0)), ..Default::default() });
+        assert_eq!(app.cfg.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["C", "B", "A"], "회사 그룹 안에서만 이동(집 B 자리 유지)");
+        app.handle_list_actions(ListActions { move_group: Some(("집".into(), 0)), ..Default::default() });
+        assert_eq!(app.cfg.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "C", "A"]);
+        app.handle_list_actions(ListActions { toggle_group: Some("집".into()), ..Default::default() });
+        assert!(app.cfg.collapsed_groups.is_empty());
+        app.handle_list_actions(ListActions { toggle_group: Some("집".into()), ..Default::default() });
+        assert_eq!(app.cfg.collapsed_groups, ["집"]);
         // 중복 J 상태의 설정 폼을 그려도 패닉이 없어야 한다
         for _ in 0..2 {
             app.draft = Some(Draft::new(app.cfg.profiles[0].clone(), false));
