@@ -22,14 +22,31 @@ struct Task {
     latest_rclone: Option<String>,
 }
 
+/// 설정 팝업에서 편집 중인 임시 복사본. [적용]을 눌러야 실제 설정과 비밀번호에 반영된다.
+pub struct Draft {
+    orig: Profile,
+    p: Profile,
+    pw: String,
+    keypass: String,
+    is_new: bool,
+}
+
+impl Draft {
+    fn new(p: Profile, is_new: bool) -> Self {
+        Draft { orig: p.clone(), p, pw: String::new(), keypass: String::new(), is_new }
+    }
+    /// 저장할 변경이 있는가 (새 프로필은 항상 저장 대상)
+    fn changed(&self) -> bool {
+        self.is_new || self.p != self.orig || !self.pw.is_empty() || !self.keypass.is_empty()
+    }
+}
+
 pub struct App {
     cfg: Config,
     mgr: Arc<Manager>,
     sel: Option<usize>,
-    loaded_sel: Option<String>,
-    pw_buf: String,
-    keypass_buf: String,
-    dirty: bool,
+    draft: Option<Draft>,
+    confirm_discard: bool,
     task: Arc<Mutex<Task>>,
     rclone_ok: bool,
     winfsp_ok: bool,
@@ -91,10 +108,8 @@ impl App {
             sel: if cfg.profiles.is_empty() { None } else { Some(0) },
             cfg,
             mgr,
-            loaded_sel: None,
-            pw_buf: String::new(),
-            keypass_buf: String::new(),
-            dirty: false,
+            draft: None,
+            confirm_discard: false,
             task: Arc::new(Mutex::new(Task::default())),
             rclone_ok: false,
             winfsp_ok: false,
@@ -141,27 +156,40 @@ impl App {
             self.notice = e;
         }
         self.mgr.sync_profiles(&self.cfg.profiles);
-        self.dirty = false;
     }
 
-    /// 입력한 비밀번호를 자격 증명 관리자에 저장
-    fn flush_secrets(&mut self) {
-        if let Some(i) = self.sel {
-            if let Some(p) = self.cfg.profiles.get(i) {
-                if !self.pw_buf.is_empty() {
-                    if let Err(e) = creds::set(&creds::pw_key(&p.id), &self.pw_buf) {
-                        self.notice = e;
-                    }
-                    self.pw_buf.clear();
-                    self.cred_cache = None;
-                }
-                if !self.keypass_buf.is_empty() {
-                    let _ = creds::set(&creds::keypass_key(&p.id), &self.keypass_buf);
-                    self.keypass_buf.clear();
-                    self.cred_cache = None;
-                }
+    /// 설정 팝업의 편집 내용을 실제 설정과 자격 증명 관리자에 반영
+    fn apply_draft(&mut self) {
+        let Some(d) = self.draft.take() else { return };
+        let id = d.p.id.clone();
+        if !d.pw.is_empty() {
+            if let Err(e) = creds::set(&creds::pw_key(&id), &d.pw) {
+                self.notice = e;
             }
         }
+        if !d.keypass.is_empty() {
+            if let Err(e) = creds::set(&creds::keypass_key(&id), &d.keypass) {
+                self.notice = e;
+            }
+        }
+        match self.cfg.profiles.iter().position(|q| q.id == id) {
+            Some(pos) => self.cfg.profiles[pos] = d.p,
+            None => {
+                self.cfg.profiles.push(d.p);
+                self.sel = Some(self.cfg.profiles.len() - 1);
+            }
+        }
+        self.cred_cache = None;
+        self.save();
+        self.show_settings = false;
+        self.confirm_discard = false;
+    }
+
+    /// 설정 팝업을 버리고 닫는다
+    fn discard_draft(&mut self) {
+        self.draft = None;
+        self.show_settings = false;
+        self.confirm_discard = false;
     }
 
     fn run_task(&self, f: impl FnOnce(&dyn Fn(&str)) -> Result<String, String> + Send + 'static) {
@@ -203,7 +231,7 @@ impl App {
     fn status_color(s: &Status) -> Color32 {
         match s {
             Status::Connected => GREEN,
-            Status::Connecting | Status::Retrying(_) | Status::AwaitingTrust(_) | Status::Closing(_) => YELLOW,
+            Status::Connecting | Status::WaitingNetwork(_) | Status::Retrying(_) | Status::AwaitingTrust(_) | Status::Closing(_) => YELLOW,
             Status::Error(_) => RED,
             Status::Idle => GRAY,
         }
@@ -213,6 +241,7 @@ impl App {
         match s {
             Status::Idle => "연결 안 됨".into(),
             Status::Connecting => "연결 중...".into(),
+            Status::WaitingNetwork(n) => format!("네트워크(NAS) 응답 대기 중... (최대 {}분 {:02}초 남음)", n / 60, n % 60),
             Status::Connected => format!("연결됨 ({}:)", drive.unwrap_or('?')),
             Status::Retrying(n) => format!("연결이 끊겨 재시도 대기 중 ({n}/3)"),
             Status::Error(_) => "오류".into(),
@@ -308,13 +337,9 @@ impl App {
     }
 
     // -------------------------------------------------------------- 편집 폼
-    fn ui_form(&mut self, ui: &mut egui::Ui, idx: usize) {
-        let id = self.cfg.profiles[idx].id.clone();
-        if self.loaded_sel.as_deref() != Some(id.as_str()) {
-            self.pw_buf.clear();
-            self.keypass_buf.clear();
-            self.loaded_sel = Some(id.clone());
-        }
+    fn ui_form(&mut self, ui: &mut egui::Ui) {
+        let Some(mut d) = self.draft.take() else { return };
+        let id = d.p.id.clone();
         let (has_pw, has_kp) = match &self.cred_cache {
             Some((cid, a, b)) if *cid == id => (*a, *b),
             _ => {
@@ -325,20 +350,13 @@ impl App {
             }
         };
         let (status, _drive) = self.mgr.status_of(&id);
-        let locked = !matches!(status, Status::Idle | Status::Error(_));
+        let locked = Self::is_locked(&status);
         let mut changed = false;
         // 다른 프로필이 이미 지정한 드라이브 문자 -> 그 프로필 이름
-        let taken: Vec<(String, String)> = self
-            .cfg
-            .profiles
-            .iter()
-            .enumerate()
-            .filter(|(i, q)| *i != idx && !q.drive.trim().is_empty())
-            .map(|(_, q)| (q.drive.trim().to_uppercase(), if q.name.is_empty() { "(이름 없음)".to_string() } else { q.name.clone() }))
-            .collect();
+        let taken = self.taken_drives(&id);
 
         {
-            let p = &mut self.cfg.profiles[idx];
+            let p = &mut d.p;
             ui.add_enabled_ui(!locked, |ui| {
                 egui::Grid::new("form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("이름");
@@ -396,11 +414,11 @@ impl App {
                         });
                         ui.end_row();
                         ui.label("키 암호");
-                        ui.add(egui::TextEdit::singleline(&mut self.keypass_buf).password(true).hint_text(if has_kp { "저장됨 (바꾸려면 입력)" } else { "암호가 없으면 비워 두세요" }).desired_width(280.0));
+                        ui.add(egui::TextEdit::singleline(&mut d.keypass).password(true).hint_text(if has_kp { "저장됨 (바꾸려면 입력)" } else { "암호가 없으면 비워 두세요" }).desired_width(280.0));
                         ui.end_row();
                     } else {
                         ui.label("비밀번호");
-                        ui.add(egui::TextEdit::singleline(&mut self.pw_buf).password(true).hint_text(if has_pw { "저장됨 (바꾸려면 입력)" } else { "Windows 자격 증명 관리자에 저장됩니다" }).desired_width(280.0));
+                        ui.add(egui::TextEdit::singleline(&mut d.pw).password(true).hint_text(if has_pw { "저장됨 (바꾸려면 입력)" } else { "Windows 자격 증명 관리자에 저장됩니다" }).desired_width(280.0));
                         ui.end_row();
                     }
 
@@ -508,20 +526,71 @@ impl App {
             }
         }
 
-        ui.add_space(6.0);
+        if locked {
+            ui.add_space(4.0);
+            ui.label(RichText::new("연결 중에는 설정을 바꿀 수 없습니다. 먼저 연결을 해제해 주세요.").color(YELLOW));
+        }
+        let _ = changed;
+        self.draft = Some(d);
+    }
+
+    /// 다른 프로필이 지정한 드라이브 문자(대문자) -> 프로필 이름
+    fn taken_drives(&self, my_id: &str) -> Vec<(String, String)> {
+        self.cfg
+            .profiles
+            .iter()
+            .filter(|q| q.id != my_id && !q.drive.trim().is_empty())
+            .map(|q| (q.drive.trim().to_uppercase(), if q.name.is_empty() { "(이름 없음)".to_string() } else { q.name.clone() }))
+            .collect()
+    }
+
+    /// 설정 팝업 맨 아래 [적용] [취소] [삭제]
+    fn ui_form_buttons(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.draft.as_ref() else { return };
+        let id = d.p.id.clone();
+        let locked = Self::is_locked(&self.mgr.status_of(&id).0);
+        let drive = d.p.drive.trim().to_uppercase();
+        let dup = !drive.is_empty() && self.taken_drives(&id).iter().any(|(l, _)| *l == drive);
+        let changed = d.changed();
+        let is_new = d.is_new;
+        let mut do_apply = false;
+        let mut do_cancel = false;
+        let mut do_delete = false;
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.add_enabled(!locked, egui::Button::new("이 프로필 삭제")).clicked() {
-                self.delete_info = cache::info(&id);
-                self.confirm_delete = true;
+            if ui.add_enabled(changed && !locked && !dup, egui::Button::new(RichText::new("  적용  ").strong())).clicked() {
+                do_apply = true;
             }
-            if locked {
-                ui.label(RichText::new("연결 중에는 설정을 바꿀 수 없습니다. 먼저 연결을 해제해 주세요.").color(YELLOW));
+            if ui.button("  취소  ").clicked() {
+                do_cancel = true;
+            }
+            if !is_new {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!locked, egui::Button::new("이 프로필 삭제")).clicked() {
+                        do_delete = true;
+                    }
+                });
             }
         });
-
-        if changed {
-            self.dirty = true;
+        if dup {
+            ui.colored_label(RED, "드라이브 문자가 다른 프로필과 겹쳐서 적용할 수 없습니다.");
+        } else if !changed {
+            ui.label(RichText::new("변경한 내용이 없습니다.").weak());
+        } else {
+            ui.label(RichText::new("[적용]을 눌러야 저장됩니다.").weak());
+        }
+        if do_apply {
+            self.apply_draft();
+        } else if do_cancel {
+            if changed && !is_new {
+                self.confirm_discard = true;
+            } else {
+                self.discard_draft();
+            }
+        } else if do_delete {
+            self.sel = self.cfg.profiles.iter().position(|q| q.id == id);
+            self.delete_info = cache::info(&id);
+            self.confirm_delete = true;
         }
     }
 
@@ -529,7 +598,6 @@ impl App {
     fn move_profile(&mut self, from: usize, to: usize) {
         let n = self.cfg.profiles.len();
         if from < n && to < n && from != to {
-            self.flush_secrets();
             let sel_id = self.sel.and_then(|i| self.cfg.profiles.get(i)).map(|p| p.id.clone());
             let p = self.cfg.profiles.remove(from);
             self.cfg.profiles.insert(to, p);
@@ -748,11 +816,34 @@ impl eframe::App for App {
         let mut drag_stopped = false;
         let mut card_rects: Vec<egui::Rect> = Vec::new();
         let drag_now = self.drag_from;
+        let mut act_connect_all = false;
+        let mut act_disconnect_all = false;
+        let (any_idle, any_active) = {
+            let mut idle = false;
+            let mut active = false;
+            for p in &self.cfg.profiles {
+                match self.mgr.status_of(&p.id).0 {
+                    Status::Idle | Status::Error(_) => idle = true,
+                    Status::Closing(_) => {}
+                    _ => active = true,
+                }
+            }
+            (idle, active)
+        };
+        let modal_open = self.show_settings;
         egui::CentralPanel::default().show(ui, |ui| {
+          ui.add_enabled_ui(!modal_open, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("접속 프로필").strong().size(16.0));
                 if ui.button("+ 추가").clicked() {
                     act_add = true;
+                }
+                ui.separator();
+                if ui.add_enabled(any_idle, egui::Button::new("모두 연결")).on_hover_text("연결이 안 된 프로필을 모두 연결합니다").clicked() {
+                    act_connect_all = true;
+                }
+                if ui.add_enabled(any_active, egui::Button::new("모두 해제")).on_hover_text("연결된 프로필을 모두 해제합니다 (업로드가 남아 있으면 끝날 때까지 기다립니다)").clicked() {
+                    act_disconnect_all = true;
                 }
             });
             ui.separator();
@@ -796,11 +887,11 @@ impl eframe::App for App {
                                         ui.add_enabled(false, egui::Button::new("해제 중..."));
                                         ui.spinner();
                                     }
-                                    Status::Connected | Status::Retrying(_) | Status::Connecting | Status::AwaitingTrust(_) => {
+                                    Status::Connected | Status::Retrying(_) | Status::Connecting | Status::WaitingNetwork(_) | Status::AwaitingTrust(_) => {
                                         if ui.add(egui::Button::new(RichText::new("연결 해제").strong())).clicked() {
                                             act_disconnect = Some(p.id.clone());
                                         }
-                                        if matches!(st, Status::Connecting) {
+                                        if matches!(st, Status::Connecting | Status::WaitingNetwork(_)) {
                                             ui.spinner();
                                         }
                                     }
@@ -842,6 +933,7 @@ impl eframe::App for App {
                     }
                 }
             }
+          });
         });
         if drag_started.is_some() {
             self.drag_from = drag_started;
@@ -854,24 +946,19 @@ impl eframe::App for App {
             self.move_profile(a, b);
         }
         if act_add {
-            self.flush_secrets();
-            self.save();
-            self.cfg.profiles.push(Profile::default());
-            self.sel = Some(self.cfg.profiles.len() - 1);
+            self.draft = Some(Draft::new(Profile::default(), true));
             self.show_settings = true;
-            self.save();
+            self.confirm_discard = false;
         }
         if let Some(i) = act_settings {
-            self.flush_secrets();
-            if self.dirty {
-                self.save();
+            if let Some(p) = self.cfg.profiles.get(i).cloned() {
+                self.draft = Some(Draft::new(p, false));
+                self.cred_cache = None;
+                self.show_settings = true;
+                self.confirm_discard = false;
             }
-            self.sel = Some(i);
-            self.show_settings = true;
         }
         if let Some(i) = act_connect {
-            self.flush_secrets();
-            self.save();
             if let Some(p) = self.cfg.profiles.get(i).cloned() {
                 self.mgr.connect(p, false);
             }
@@ -879,40 +966,61 @@ impl eframe::App for App {
         if let Some(id) = act_disconnect {
             self.mgr.disconnect(&id);
         }
-
-        // 설정 팝업
-        if self.show_settings {
-            match self.sel.filter(|i| *i < self.cfg.profiles.len()) {
-                Some(i) => {
-                    let mut open = true;
-                    let title = {
-                        let n = &self.cfg.profiles[i].name;
-                        format!("프로필 설정 - {}", if n.is_empty() { "(이름 없음)" } else { n })
-                    };
-                    #[allow(deprecated)]
-                    let win = egui::Window::new(title).id(egui::Id::new("settings_popup")).open(&mut open).collapsible(false).default_size([540.0, 640.0]).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center());
-                    win.show(&ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_form(ui, i));
-                    });
-                    if !open {
-                        self.show_settings = false;
-                        self.flush_secrets();
-                        if self.dirty {
-                            self.save();
-                        }
-                    }
+        if act_connect_all {
+            for p in self.cfg.profiles.clone() {
+                if matches!(self.mgr.status_of(&p.id).0, Status::Idle | Status::Error(_)) {
+                    self.mgr.connect(p, false);
                 }
-                None => self.show_settings = false,
+            }
+        }
+        if act_disconnect_all {
+            for p in self.cfg.profiles.clone() {
+                if !matches!(self.mgr.status_of(&p.id).0, Status::Idle | Status::Error(_) | Status::Closing(_)) {
+                    self.mgr.disconnect(&p.id);
+                }
             }
         }
 
-        // 포커스가 없을 때(입력이 끝났을 때) 변경 사항 저장
-        let no_focus = ctx.memory(|m| m.focused().is_none());
-        if no_focus && (!self.pw_buf.is_empty() || !self.keypass_buf.is_empty()) {
-            self.flush_secrets(); // 입력을 마치면 곧바로 자격 증명 관리자에 저장
+        // 설정 팝업 (편집 내용은 [적용]을 눌러야 저장된다)
+        if self.show_settings {
+            if self.draft.is_none() {
+                self.show_settings = false;
+            } else {
+                let mut open = true;
+                let title = {
+                    let d = self.draft.as_ref().unwrap();
+                    let n = &d.p.name;
+                    if d.is_new { "새 프로필".to_string() } else { format!("프로필 설정 - {}", if n.is_empty() { "(이름 없음)" } else { n }) }
+                };
+                #[allow(deprecated)]
+                let win = egui::Window::new(title).id(egui::Id::new("settings_popup")).open(&mut open).collapsible(false).default_size([540.0, 640.0]).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center());
+                win.show(&ctx, |ui| {
+                    let h = (ui.available_height() - 76.0).max(120.0);
+                    egui::ScrollArea::vertical().max_height(h).show(ui, |ui| self.ui_form(ui));
+                    self.ui_form_buttons(ui);
+                });
+                if !open {
+                    // X 버튼: 고친 내용이 있으면 한 번 확인
+                    if self.draft.as_ref().map(|d| d.changed() && !d.is_new).unwrap_or(false) {
+                        self.confirm_discard = true;
+                    } else {
+                        self.discard_draft();
+                    }
+                }
+            }
         }
-        if self.dirty && no_focus {
-            self.save();
+        if self.confirm_discard {
+            egui::Window::new("변경 사항을 버릴까요?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                ui.label("[적용]을 누르지 않은 변경 내용이 사라집니다.");
+                ui.horizontal(|ui| {
+                    if ui.button("버리기").clicked() {
+                        self.discard_draft();
+                    }
+                    if ui.button("계속 편집").clicked() {
+                        self.confirm_discard = false;
+                    }
+                });
+            });
         }
 
         self.ui_trust_dialog(&ctx);
@@ -944,8 +1052,7 @@ impl eframe::App for App {
                             }
                             self.cfg.profiles.remove(i);
                             self.sel = if self.cfg.profiles.is_empty() { None } else { Some(i.saturating_sub(1)) };
-                            self.show_settings = false;
-                            self.loaded_sel = None;
+                            self.discard_draft();
                             self.save();
                             self.confirm_delete = false;
                         }
@@ -983,10 +1090,6 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.flush_secrets();
-        if self.dirty {
-            self.save();
-        }
         self.mgr.disconnect_all();
     }
 }
@@ -1014,8 +1117,12 @@ fn set_autostart(on: bool) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// 환경 변수(데이터 폴더)를 바꾸는 테스트들이 동시에 돌지 않도록 한다
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cache_window_lists_rows_and_clear_works_headless() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("nc_ui_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let cache_root = base.join("local").join("NASConnect").join("cache");
@@ -1074,6 +1181,7 @@ mod tests {
 
     #[test]
     fn reorder_and_duplicate_drive_form_render() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("nc_ui_test2_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         unsafe {
@@ -1100,8 +1208,68 @@ mod tests {
         assert_eq!(app.cfg.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A", "C"]);
         // 중복 J 상태의 설정 폼을 그려도 패닉이 없어야 한다
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_form(ui, 0));
+            app.draft = Some(Draft::new(app.cfg.profiles[0].clone(), false));
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.ui_form(ui);
+                app.ui_form_buttons(ui);
+            });
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn draft_apply_and_cancel() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("nc_ui_test3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", base.join("local"));
+            std::env::set_var("NASCONNECT_DATA_DIR", base.join("data"));
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone(), Manager::new());
+        app.cfg.profiles.clear();
+
+        // 새 프로필: [취소]하면 목록에 추가되지 않는다
+        let mut p = Profile::default();
+        p.name = "새것".into();
+        app.draft = Some(Draft::new(p.clone(), true));
+        app.show_settings = true;
+        app.discard_draft();
+        assert!(app.cfg.profiles.is_empty() && !app.show_settings);
+
+        // 새 프로필: [적용]하면 추가되고 파일에도 저장된다
+        app.draft = Some(Draft::new(p, true));
+        app.show_settings = true;
+        app.apply_draft();
+        assert_eq!(app.cfg.profiles.len(), 1);
+        assert_eq!(app.cfg.profiles[0].name, "새것");
+        assert!(!app.show_settings && app.draft.is_none());
+        assert!(config::load().profiles.iter().any(|q| q.name == "새것"), "profiles.json 에 저장");
+
+        // 기존 프로필: 고치기만 하면 반영되지 않고, 변경 여부가 감지된다
+        let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
+        assert!(!d.changed());
+        d.p.name = "바꿈".into();
+        assert!(d.changed());
+        app.draft = Some(d);
+        assert_eq!(app.cfg.profiles[0].name, "새것", "적용 전에는 실제 설정이 그대로");
+        app.discard_draft();
+        assert_eq!(app.cfg.profiles[0].name, "새것");
+        assert_eq!(config::load().profiles[0].name, "새것");
+
+        // 기존 프로필: [적용]하면 바뀐다(같은 id 로 교체)
+        let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
+        d.p.name = "바꿈".into();
+        app.draft = Some(d);
+        app.apply_draft();
+        assert_eq!(app.cfg.profiles.len(), 1);
+        assert_eq!(config::load().profiles[0].name, "바꿈");
+
+        // 비밀번호/키 암호를 입력만 해도 '변경 있음'
+        let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
+        d.pw = "x".into();
+        assert!(d.changed());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
