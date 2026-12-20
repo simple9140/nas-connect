@@ -50,16 +50,23 @@ pub struct App {
 }
 
 pub fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    // 메모리 절약: 한글 폰트(맑은 고딕)만 올린다. 영문/숫자도 이 폰트에 들어 있다.
+    // 시스템 폰트를 못 읽으면 egui 기본 폰트로 되돌린다.
+    let mut fonts = egui::FontDefinitions::empty();
+    let mut loaded = false;
     for name in ["malgun.ttf", "malgunsl.ttf"] {
         let p = std::path::Path::new(r"C:\Windows\Fonts").join(name);
         if let Ok(bytes) = std::fs::read(&p) {
             fonts.font_data.insert("korean".into(), Arc::new(egui::FontData::from_owned(bytes)));
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().insert(0, "korean".into());
+                fonts.families.entry(fam).or_default().push("korean".into());
             }
+            loaded = true;
             break;
         }
+    }
+    if !loaded {
+        fonts = egui::FontDefinitions::default();
     }
     ctx.set_fonts(fonts);
     ctx.global_style_mut(|s| {

@@ -38,6 +38,29 @@ pub fn hide_main_window() {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
+    schedule_trim();
+}
+
+static TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 창을 숨긴 뒤 잠시 기다렸다가 작업 집합을 비운다(쓰지 않는 메모리를 Windows 가 회수).
+/// 창을 다시 열면 필요한 부분만 되살아난다.
+fn schedule_trim() {
+    use std::sync::atomic::Ordering;
+    if TRIM_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        unsafe {
+            if let Ok(h) = FindWindowW(None, w!("NASConnect")) {
+                if !IsWindowVisible(h).as_bool() {
+                    let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+                }
+            }
+        }
+        TRIM_PENDING.store(false, Ordering::SeqCst);
+    });
 }
 
 fn toggle_main_window() {
@@ -45,6 +68,7 @@ fn toggle_main_window() {
         if let Ok(h) = FindWindowW(None, w!("NASConnect")) {
             if IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_HIDE);
+                schedule_trim();
             } else {
                 show_main_window();
             }
