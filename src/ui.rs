@@ -44,9 +44,17 @@ pub struct App {
     show_cache: bool,
     /// 설정 팝업(선택된 프로필 편집)
     show_settings: bool,
+    /// 카드 순서를 끌어서 바꾸는 중인 프로필 위치
+    drag_from: Option<usize>,
     cache_rows: Vec<(String, CacheInfo)>,
     confirm_clear: Option<(String, CacheInfo)>,
     ctx: egui::Context,
+}
+
+/// 끌어서 놓을 때: `ins`는 원래 목록에서 '이 카드 앞에 끼워 넣기' 위치(0..=개수).
+/// 항목을 먼저 뺀 뒤 넣으므로 아래로 옮길 때는 한 칸 보정한다.
+fn drop_index(from: usize, ins: usize) -> usize {
+    if ins > from { ins - 1 } else { ins }
 }
 
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -100,6 +108,7 @@ impl App {
             delete_info: CacheInfo::default(),
             show_cache: false,
             show_settings: false,
+            drag_from: None,
             cache_rows: vec![],
             confirm_clear: None,
             ctx,
@@ -318,6 +327,15 @@ impl App {
         let (status, _drive) = self.mgr.status_of(&id);
         let locked = !matches!(status, Status::Idle | Status::Error(_));
         let mut changed = false;
+        // 다른 프로필이 이미 지정한 드라이브 문자 -> 그 프로필 이름
+        let taken: Vec<(String, String)> = self
+            .cfg
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(i, q)| *i != idx && !q.drive.trim().is_empty())
+            .map(|(_, q)| (q.drive.trim().to_uppercase(), if q.name.is_empty() { "(이름 없음)".to_string() } else { q.name.clone() }))
+            .collect();
 
         {
             let p = &mut self.cfg.profiles[idx];
@@ -428,9 +446,24 @@ impl App {
                     egui::ComboBox::from_id_salt("drive").selected_text(cur).show_ui(ui, |ui| {
                         changed |= ui.selectable_value(&mut p.drive, String::new(), "자동").changed();
                         for c in 'D'..='Z' {
-                            changed |= ui.selectable_value(&mut p.drive, c.to_string(), format!("{c}:")).changed();
+                            let owner = taken.iter().find(|(l, _)| *l == c.to_string()).map(|(_, n)| n.clone());
+                            let label = match &owner {
+                                Some(n) => format!("{c}:  ({n} 사용 중)"),
+                                None => format!("{c}:"),
+                            };
+                            let selected = p.drive.eq_ignore_ascii_case(&c.to_string());
+                            if ui.add_enabled(owner.is_none(), egui::Button::selectable(selected, label)).clicked() {
+                                p.drive = c.to_string();
+                                changed = true;
+                                ui.close();
+                            }
                         }
                     });
+                    if let Some((_, n)) = taken.iter().find(|(l, _)| *l == p.drive.trim().to_uppercase()) {
+                        ui.end_row();
+                        ui.label("");
+                        ui.colored_label(RED, format!("이 드라이브 문자는 '{n}' 프로필도 쓰고 있습니다. 다른 문자를 고르세요."));
+                    }
                     ui.end_row();
 
                     if p.protocol != Protocol::Smb {
@@ -489,6 +522,19 @@ impl App {
 
         if changed {
             self.dirty = true;
+        }
+    }
+
+    /// `from` 위치의 프로필을 `to` 위치(이동 후의 최종 위치)로 옮긴다. 선택된 프로필도 따라간다.
+    fn move_profile(&mut self, from: usize, to: usize) {
+        let n = self.cfg.profiles.len();
+        if from < n && to < n && from != to {
+            self.flush_secrets();
+            let sel_id = self.sel.and_then(|i| self.cfg.profiles.get(i)).map(|p| p.id.clone());
+            let p = self.cfg.profiles.remove(from);
+            self.cfg.profiles.insert(to, p);
+            self.sel = sel_id.and_then(|id| self.cfg.profiles.iter().position(|q| q.id == id));
+            self.save();
         }
     }
 
@@ -697,6 +743,11 @@ impl eframe::App for App {
         let mut act_connect: Option<usize> = None;
         let mut act_disconnect: Option<String> = None;
         let mut act_settings: Option<usize> = None;
+        let mut act_move: Option<(usize, usize)> = None;
+        let mut drag_started: Option<usize> = None;
+        let mut drag_stopped = false;
+        let mut card_rects: Vec<egui::Rect> = Vec::new();
+        let drag_now = self.drag_from;
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("접속 프로필").strong().size(16.0));
@@ -712,7 +763,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, p) in self.cfg.profiles.iter().enumerate() {
                     let (st, d) = self.mgr.status_of(&p.id);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let card = egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("●").color(Self::status_color(&st)).size(18.0));
@@ -722,6 +773,21 @@ impl eframe::App for App {
                                 ui.label(RichText::new(Self::status_text(&st, d)).weak());
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // 끌어서 순서 바꾸기 손잡이 (줄 3개)
+                                let (hrect, hresp) = ui.allocate_exact_size(egui::vec2(26.0, 40.0), egui::Sense::drag());
+                                let hresp = hresp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("끌어서 순서 바꾸기");
+                                let active = hresp.hovered() || drag_now == Some(i);
+                                let col = if active { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                                for k in -1..=1 {
+                                    let y = hrect.center().y + k as f32 * 6.0;
+                                    ui.painter().line_segment([egui::pos2(hrect.left() + 5.0, y), egui::pos2(hrect.right() - 5.0, y)], egui::Stroke::new(2.0, col));
+                                }
+                                if hresp.drag_started() {
+                                    drag_started = Some(i);
+                                }
+                                if hresp.drag_stopped() {
+                                    drag_stopped = true;
+                                }
                                 if ui.button("설정").clicked() {
                                     act_settings = Some(i);
                                 }
@@ -755,10 +821,38 @@ impl eframe::App for App {
                             ui.colored_label(RED, e);
                         }
                     });
+                    card_rects.push(card.response.rect);
                 }
             });
-        });
 
+            // 끄는 동안: 놓을 위치에 줄을 그리고, 놓으면 이동
+            if let Some(from) = drag_now.or(drag_started) {
+                if let (Some(ptr), false) = (ui.ctx().pointer_latest_pos(), card_rects.is_empty()) {
+                    // 삽입 위치(원래 목록 기준): 포인터보다 위에 중심이 있는 카드 수
+                    let ins = card_rects.iter().filter(|r| r.center().y < ptr.y).count();
+                    let line_y = if ins == 0 { card_rects[0].top() - 3.0 } else { card_rects[ins - 1].bottom() + 3.0 };
+                    let x0 = card_rects[0].left();
+                    let x1 = card_rects[0].right();
+                    ui.painter().line_segment([egui::pos2(x0, line_y), egui::pos2(x1, line_y)], egui::Stroke::new(3.0, egui::Color32::from_rgb(70, 140, 255)));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                    if drag_stopped {
+                        let to = drop_index(from, ins);
+                        act_move = Some((from, to));
+                    }
+                }
+            }
+        });
+        if drag_started.is_some() {
+            self.drag_from = drag_started;
+        }
+        if drag_stopped {
+            self.drag_from = None;
+        }
+
+        if let Some((a, b)) = act_move {
+            self.move_profile(a, b);
+        }
         if act_add {
             self.flush_secrets();
             self.save();
@@ -955,6 +1049,59 @@ mod tests {
         app.refresh_cache_rows();
         assert_eq!(app.cache_rows.len(), 1);
         assert!(cache_root.join("pdirty").exists() && !cache_root.join("pclean").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drop_index_matches_visual_position() {
+        // 목록 [A,B,C,D] 에서 A(0)를 C 앞(ins=2)에 놓으면 [B,A,C,D] -> 최종 위치 1
+        assert_eq!(drop_index(0, 2), 1);
+        // A를 맨 끝(ins=4)에 놓으면 최종 위치 3
+        assert_eq!(drop_index(0, 4), 3);
+        // A를 자기 바로 앞/뒤(ins=0 또는 1)에 놓으면 제자리
+        assert_eq!(drop_index(0, 0), 0);
+        assert_eq!(drop_index(0, 1), 0);
+        // D(3)를 B 앞(ins=1)에 놓으면 최종 위치 1
+        assert_eq!(drop_index(3, 1), 1);
+        // D를 맨 끝(ins=4)에 놓으면 제자리
+        assert_eq!(drop_index(3, 4), 3);
+        // 실제로 옮겼을 때 결과 확인
+        let mut v = vec!['A', 'B', 'C', 'D'];
+        let x = v.remove(0);
+        v.insert(drop_index(0, 3), x); // C와 D 사이
+        assert_eq!(v, ['B', 'C', 'A', 'D']);
+    }
+
+    #[test]
+    fn reorder_and_duplicate_drive_form_render() {
+        let base = std::env::temp_dir().join(format!("nc_ui_test2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", base.join("local"));
+            std::env::set_var("NASCONNECT_DATA_DIR", base.join("data"));
+        }
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut app = App::new(ctx.clone(), Manager::new());
+        app.cfg.profiles.clear();
+        for (n, d) in [("A", "J"), ("B", "J"), ("C", "K")] {
+            let mut p = Profile::default();
+            p.name = n.into();
+            p.drive = d.into();
+            app.cfg.profiles.push(p);
+        }
+        app.sel = Some(1);
+        app.move_profile(1, 0);
+        let names: Vec<_> = app.cfg.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["B", "A", "C"]);
+        assert_eq!(app.sel, Some(0), "선택도 따라 이동");
+        app.move_profile(0, 9); // 범위 밖은 무시
+        app.move_profile(2, 2);
+        assert_eq!(app.cfg.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A", "C"]);
+        // 중복 J 상태의 설정 폼을 그려도 패닉이 없어야 한다
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_form(ui, 0));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }
