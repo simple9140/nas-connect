@@ -1,0 +1,31 @@
+# NASConnect
+
+NAS를 Windows 드라이브로 마운트하고 해제하는 작은 GUI 도구입니다. (Rust + egui)
+
+- 지원 프로토콜: **SMB**, **WebDAV**, **FTP(S)**, **SFTP**
+- SMB는 Windows 기본 기능, WebDAV/FTP/SFTP는 [rclone](https://rclone.org) + [WinFsp](https://winfsp.dev)로 마운트합니다.
+- 비밀번호는 Windows 자격 증명 관리자에 저장하며 `profiles.json`/로그에는 남기지 않습니다.
+- SFTP 서버 지문은 처음 접속 때 확인 후 저장하고, 바뀌면 접속을 차단합니다.
+- 트레이 상주, 연결 끊김 자동 재연결, 해제 시 미업로드 파일 대기, 캐시 관리(최대 10GB) 지원.
+- Windows 10 이상.
+
+## 사용
+1. `NASConnect.exe` 실행. WebDAV/FTP/SFTP를 쓰려면 상단 `준비 상태`의 [rclone 설치], [WinFsp 설치] 버튼을 누릅니다. (SMB만 쓰면 불필요)
+2. `+ 추가`로 프로필을 만들고 `연결`.
+
+## 빌드
+```
+cargo build --release
+```
+결과물: `target/release/nasconnect.exe` (단일 exe, 아이콘 포함).
+
+## 데이터 위치
+exe 옆에 `profiles.json`, `known_hosts`, `tools\`, `logs\` 가 생깁니다(쓰기 불가 시 `%APPDATA%\NASConnect`). 캐시는 `%LOCALAPPDATA%\NASConnect\cache`.
+환경 변수 `NASCONNECT_DATA_DIR`로 데이터 폴더를 바꿀 수 있습니다.
+
+## 테스트
+```
+cargo test --release
+# rclone 을 내려받아 로컬 SFTP/WebDAV/FTP 서버로 마운트까지 확인하는 통합 테스트 (수동)
+cargo test --release e2e -- --ignored --nocapture   # NC_E2E_DIR, NASCONNECT_DATA_DIR 필요
+```

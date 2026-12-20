@@ -1,0 +1,6 @@
+/target
+/tools
+/logs
+profiles.json
+known_hosts
+*.exe

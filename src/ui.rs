@@ -1,0 +1,896 @@
+//! egui 화면: 준비 상태, 프로필 목록, 편집 폼, 연결/해제, 로그 창.
+use crate::cache::{self, CacheInfo};
+use crate::config::{self, Config, Profile, Protocol};
+use crate::creds;
+use crate::mount::{Manager, Status};
+use crate::{setup, tray};
+use eframe::egui::{self, Color32, RichText};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
+const YELLOW: Color32 = Color32::from_rgb(220, 160, 20);
+const RED: Color32 = Color32::from_rgb(210, 50, 50);
+const GRAY: Color32 = Color32::from_rgb(130, 135, 145);
+
+#[derive(Default)]
+struct Task {
+    busy: bool,
+    msg: String,
+    error: bool,
+    done_flag: bool,
+    latest_rclone: Option<String>,
+}
+
+pub struct App {
+    cfg: Config,
+    mgr: Arc<Manager>,
+    sel: Option<usize>,
+    loaded_sel: Option<String>,
+    pw_buf: String,
+    keypass_buf: String,
+    dirty: bool,
+    task: Arc<Mutex<Task>>,
+    rclone_ok: bool,
+    winfsp_ok: bool,
+    rclone_ver: Option<String>,
+    last_probe: Instant,
+    show_log: bool,
+    confirm_delete: bool,
+    notice: String,
+    cred_cache: Option<(String, bool, bool)>,
+    start_hidden: Option<Instant>,
+    delete_info: CacheInfo,
+    show_cache: bool,
+    cache_rows: Vec<(String, CacheInfo)>,
+    confirm_clear: Option<(String, CacheInfo)>,
+    ctx: egui::Context,
+}
+
+pub fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for name in ["malgun.ttf", "malgunsl.ttf"] {
+        let p = std::path::Path::new(r"C:\Windows\Fonts").join(name);
+        if let Ok(bytes) = std::fs::read(&p) {
+            fonts.font_data.insert("korean".into(), Arc::new(egui::FontData::from_owned(bytes)));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().insert(0, "korean".into());
+            }
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+    });
+}
+
+impl App {
+    pub fn new(ctx: egui::Context, mgr: Arc<Manager>) -> Self {
+        let cfg = config::load();
+        mgr.sync_profiles(&cfg.profiles);
+        let mut a = App {
+            sel: if cfg.profiles.is_empty() { None } else { Some(0) },
+            cfg,
+            mgr,
+            loaded_sel: None,
+            pw_buf: String::new(),
+            keypass_buf: String::new(),
+            dirty: false,
+            task: Arc::new(Mutex::new(Task::default())),
+            rclone_ok: false,
+            winfsp_ok: false,
+            rclone_ver: None,
+            last_probe: Instant::now() - Duration::from_secs(60),
+            show_log: false,
+            confirm_delete: false,
+            notice: String::new(),
+            cred_cache: None,
+            start_hidden: std::env::args().any(|a| a == "--tray").then(Instant::now),
+            delete_info: CacheInfo::default(),
+            show_cache: false,
+            cache_rows: vec![],
+            confirm_clear: None,
+            ctx,
+        };
+        a.probe();
+        a
+    }
+
+    /// 시작 시 자동 연결
+    pub fn auto_connect(&self) {
+        for p in self.cfg.profiles.iter().filter(|p| p.auto_connect) {
+            self.mgr.connect(p.clone(), true);
+        }
+    }
+
+    fn probe(&mut self) {
+        self.rclone_ok = setup::rclone_installed();
+        self.winfsp_ok = setup::winfsp_installed();
+        if self.rclone_ok && self.rclone_ver.is_none() {
+            self.rclone_ver = setup::rclone_version();
+        }
+        if !self.rclone_ok {
+            self.rclone_ver = None;
+        }
+        self.last_probe = Instant::now();
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = config::save(&self.cfg) {
+            self.notice = e;
+        }
+        self.mgr.sync_profiles(&self.cfg.profiles);
+        self.dirty = false;
+    }
+
+    /// 입력한 비밀번호를 자격 증명 관리자에 저장
+    fn flush_secrets(&mut self) {
+        if let Some(i) = self.sel {
+            if let Some(p) = self.cfg.profiles.get(i) {
+                if !self.pw_buf.is_empty() {
+                    if let Err(e) = creds::set(&creds::pw_key(&p.id), &self.pw_buf) {
+                        self.notice = e;
+                    }
+                    self.pw_buf.clear();
+                    self.cred_cache = None;
+                }
+                if !self.keypass_buf.is_empty() {
+                    let _ = creds::set(&creds::keypass_key(&p.id), &self.keypass_buf);
+                    self.keypass_buf.clear();
+                    self.cred_cache = None;
+                }
+            }
+        }
+    }
+
+    fn run_task(&self, f: impl FnOnce(&dyn Fn(&str)) -> Result<String, String> + Send + 'static) {
+        {
+            let mut t = self.task.lock().unwrap();
+            if t.busy {
+                return;
+            }
+            t.busy = true;
+            t.error = false;
+            t.msg = "작업 중...".into();
+        }
+        let task = self.task.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let (t2, c2) = (task.clone(), ctx.clone());
+            let progress = move |m: &str| {
+                t2.lock().unwrap().msg = m.to_string();
+                c2.request_repaint();
+            };
+            let r = f(&progress);
+            let mut t = task.lock().unwrap();
+            t.busy = false;
+            t.done_flag = true;
+            match r {
+                Ok(m) => {
+                    t.msg = m;
+                    t.error = false;
+                }
+                Err(e) => {
+                    t.msg = e;
+                    t.error = true;
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn status_color(s: &Status) -> Color32 {
+        match s {
+            Status::Connected => GREEN,
+            Status::Connecting | Status::Retrying(_) | Status::AwaitingTrust(_) | Status::Closing(_) => YELLOW,
+            Status::Error(_) => RED,
+            Status::Idle => GRAY,
+        }
+    }
+
+    fn status_text(s: &Status, drive: Option<char>) -> String {
+        match s {
+            Status::Idle => "연결 안 됨".into(),
+            Status::Connecting => "연결 중...".into(),
+            Status::Connected => format!("연결됨 ({}:)", drive.unwrap_or('?')),
+            Status::Retrying(n) => format!("연결이 끊겨 재시도 대기 중 ({n}/3)"),
+            Status::Error(_) => "오류".into(),
+            Status::AwaitingTrust(_) => "서버 지문 확인 필요".into(),
+            Status::Closing(0) => "해제 중...".into(),
+            Status::Closing(n) => format!("해제 중... 대기 중인 업로드 {n}개를 NAS로 올리는 중"),
+        }
+    }
+
+    // -------------------------------------------------------------- 준비 상태 패널
+    fn ui_ready(&mut self, ui: &mut egui::Ui) {
+        let (busy, msg, err, done, latest) = {
+            let mut t = self.task.lock().unwrap();
+            let r = (t.busy, t.msg.clone(), t.error, t.done_flag, t.latest_rclone.clone());
+            t.done_flag = false;
+            r
+        };
+        if done {
+            self.probe();
+            self.rclone_ver = None;
+            self.probe();
+        }
+        if self.last_probe.elapsed() > Duration::from_secs(5) && !busy {
+            self.probe();
+        }
+        let all_ok = self.rclone_ok && self.winfsp_ok;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("준비 상태").strong());
+            ui.label(RichText::new("●").color(if self.rclone_ok { GREEN } else { RED }));
+            match (&self.rclone_ver, self.rclone_ok) {
+                (Some(v), true) => ui.label(format!("rclone {v}")),
+                (_, true) => ui.label("rclone"),
+                _ => ui.label("rclone 없음"),
+            };
+            ui.label(RichText::new("●").color(if self.winfsp_ok { GREEN } else { RED }));
+            ui.label(if self.winfsp_ok { "WinFsp" } else { "WinFsp 없음" });
+            if all_ok {
+                ui.label(RichText::new("준비 완료").color(GREEN));
+            } else {
+                ui.label(RichText::new("(SMB만 쓸 때는 필요 없습니다)").weak());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if !self.rclone_ok && ui.button("rclone 설치").clicked() {
+                    self.run_task(|p| setup::install_rclone(p));
+                }
+                if !self.winfsp_ok && ui.button("WinFsp 설치").clicked() {
+                    self.run_task(|p| setup::install_winfsp(p));
+                }
+                if !all_ok && ui.button("파일 직접 선택...").on_hover_text("인터넷이 막힌 PC: rclone.exe / rclone zip / WinFsp .msi 를 직접 고릅니다").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("rclone / WinFsp", &["exe", "zip", "msi"])
+                        .pick_file()
+                    {
+                        self.run_task(move |p| setup::install_from_file(&path, p));
+                    }
+                }
+                if self.rclone_ok && ui.button("rclone 업데이트 확인").clicked() {
+                    let installed = self.rclone_ver.clone();
+                    let any_active = self.cfg.profiles.iter().any(|p| {
+                        p.protocol != Protocol::Smb && !matches!(self.mgr.status_of(&p.id).0, Status::Idle | Status::Error(_))
+                    });
+                    let task = self.task.clone();
+                    if any_active {
+                        self.notice = "업데이트 확인 전에 WebDAV/FTP/SFTP 연결을 모두 해제해 주세요.".into();
+                    } else {
+                        self.run_task(move |_| {
+                            let latest = setup::latest_rclone_version()?;
+                            task.lock().unwrap().latest_rclone = Some(latest.clone());
+                            if installed.as_deref() == Some(latest.as_str()) {
+                                Ok(format!("rclone 이 이미 최신입니다 ({latest})"))
+                            } else {
+                                Ok(format!("새 버전 {latest} 이(가) 있습니다. 아래 [업데이트] 버튼을 눌러 주세요."))
+                            }
+                        });
+                    }
+                }
+                if let Some(l) = &latest {
+                    if self.rclone_ok && self.rclone_ver.as_deref() != Some(l.as_str()) && ui.button(format!("rclone {l} 로 업데이트")).clicked() {
+                        self.task.lock().unwrap().latest_rclone = None;
+                        self.run_task(|p| setup::install_rclone(p));
+                    }
+                }
+            });
+            if busy {
+                ui.spinner();
+            }
+            if !msg.is_empty() {
+                ui.label(RichText::new(&msg).color(if err { RED } else { Color32::GRAY }));
+            }
+        });
+    }
+
+    // -------------------------------------------------------------- 편집 폼
+    fn ui_form(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let id = self.cfg.profiles[idx].id.clone();
+        if self.loaded_sel.as_deref() != Some(id.as_str()) {
+            self.pw_buf.clear();
+            self.keypass_buf.clear();
+            self.loaded_sel = Some(id.clone());
+        }
+        let (has_pw, has_kp) = match &self.cred_cache {
+            Some((cid, a, b)) if *cid == id => (*a, *b),
+            _ => {
+                let a = creds::exists(&creds::pw_key(&id));
+                let b = creds::exists(&creds::keypass_key(&id));
+                self.cred_cache = Some((id.clone(), a, b));
+                (a, b)
+            }
+        };
+        let (status, drive) = self.mgr.status_of(&id);
+        let locked = !matches!(status, Status::Idle | Status::Error(_));
+        let mut changed = false;
+        let mut do_connect = false;
+        let mut do_disconnect = false;
+
+        {
+            let p = &mut self.cfg.profiles[idx];
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::Grid::new("form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("이름");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(280.0)).changed();
+                    ui.end_row();
+
+                    ui.label("프로토콜");
+                    let old = p.protocol;
+                    egui::ComboBox::from_id_salt("proto").selected_text(p.protocol.label()).show_ui(ui, |ui| {
+                        for pr in Protocol::ALL {
+                            ui.selectable_value(&mut p.protocol, pr, pr.label());
+                        }
+                    });
+                    if p.protocol != old {
+                        if p.port == old.default_port() || p.port == 0 {
+                            p.port = p.protocol.default_port();
+                        }
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("호스트 / IP");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut p.host).hint_text("예: 192.168.0.10 또는 nas.example.com").desired_width(280.0)).changed();
+                    ui.end_row();
+
+                    if p.protocol != Protocol::Smb {
+                        ui.label("포트");
+                        changed |= ui.add(egui::DragValue::new(&mut p.port).range(1..=65535)).changed();
+                        ui.end_row();
+                    }
+
+                    ui.label("사용자");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut p.user).desired_width(280.0)).changed();
+                    ui.end_row();
+
+                    if p.protocol == Protocol::Sftp {
+                        ui.label("인증 방식");
+                        ui.horizontal(|ui| {
+                            changed |= ui.radio_value(&mut p.use_key, false, "비밀번호").changed();
+                            changed |= ui.radio_value(&mut p.use_key, true, "키 파일").changed();
+                        });
+                        ui.end_row();
+                    }
+
+                    if p.protocol == Protocol::Sftp && p.use_key {
+                        ui.label("키 파일");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::TextEdit::singleline(&mut p.key_file).desired_width(220.0)).changed();
+                            if ui.button("찾기...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                    p.key_file = f.to_string_lossy().to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("키 암호");
+                        ui.add(egui::TextEdit::singleline(&mut self.keypass_buf).password(true).hint_text(if has_kp { "저장됨 (바꾸려면 입력)" } else { "암호가 없으면 비워 두세요" }).desired_width(280.0));
+                        ui.end_row();
+                    } else {
+                        ui.label("비밀번호");
+                        ui.add(egui::TextEdit::singleline(&mut self.pw_buf).password(true).hint_text(if has_pw { "저장됨 (바꾸려면 입력)" } else { "Windows 자격 증명 관리자에 저장됩니다" }).desired_width(280.0));
+                        ui.end_row();
+                    }
+
+                    match p.protocol {
+                        Protocol::Smb => {
+                            ui.label("공유 이름");
+                            changed |= ui.add(egui::TextEdit::singleline(&mut p.path).hint_text("예: home 또는 video").desired_width(280.0)).changed();
+                            ui.end_row();
+                        }
+                        Protocol::WebDav => {
+                            ui.label("연결 방식");
+                            changed |= ui.checkbox(&mut p.https, "HTTPS 사용 (권장)").changed();
+                            ui.end_row();
+                            ui.label("경로");
+                            changed |= ui.add(egui::TextEdit::singleline(&mut p.path).hint_text("비워 두면 최상위").desired_width(280.0)).changed();
+                            ui.end_row();
+                            ui.label("인증서");
+                            changed |= ui.checkbox(&mut p.skip_cert_check, "인증서 검증 건너뛰기 (자체 서명 인증서)").changed();
+                            ui.end_row();
+                        }
+                        Protocol::Ftp => {
+                            ui.label("암호화");
+                            changed |= ui.checkbox(&mut p.ftps, "FTPS(TLS) 사용 (권장)").changed();
+                            ui.end_row();
+                            ui.label("시작 경로");
+                            changed |= ui.add(egui::TextEdit::singleline(&mut p.path).hint_text("비워 두면 홈").desired_width(280.0)).changed();
+                            ui.end_row();
+                            if p.ftps {
+                                ui.label("인증서");
+                                changed |= ui.checkbox(&mut p.skip_cert_check, "인증서 검증 건너뛰기").changed();
+                                ui.end_row();
+                            }
+                        }
+                        Protocol::Sftp => {
+                            ui.label("시작 경로");
+                            changed |= ui.add(egui::TextEdit::singleline(&mut p.path).hint_text("예: /volume1/home (비워 두면 홈)").desired_width(280.0)).changed();
+                            ui.end_row();
+                        }
+                    }
+
+                    ui.label("드라이브 문자");
+                    let cur = if p.drive.is_empty() { "자동".to_string() } else { format!("{}:", p.drive.to_uppercase()) };
+                    egui::ComboBox::from_id_salt("drive").selected_text(cur).show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut p.drive, String::new(), "자동").changed();
+                        for c in 'D'..='Z' {
+                            changed |= ui.selectable_value(&mut p.drive, c.to_string(), format!("{c}:")).changed();
+                        }
+                    });
+                    ui.end_row();
+
+                    if p.protocol != Protocol::Smb {
+                        ui.label("캐시 크기");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut p.cache_gb).range(1..=config::MAX_CACHE_GB).suffix(" GB")).changed();
+                            ui.label(RichText::new(format!("(1~{} GB)", config::MAX_CACHE_GB)).weak());
+                        });
+                        ui.end_row();
+                    }
+
+                    ui.label("자동 연결");
+                    changed |= ui.checkbox(&mut p.auto_connect, "프로그램이 시작되면 자동으로 연결").changed();
+                    ui.end_row();
+                });
+            });
+
+            // 경고
+            if p.protocol == Protocol::Ftp && !p.ftps {
+                ui.colored_label(RED, "경고: 일반 FTP는 비밀번호와 파일이 암호화되지 않고 전송됩니다.");
+            }
+            if p.protocol == Protocol::WebDav && !p.https {
+                ui.colored_label(RED, "경고: HTTP는 비밀번호와 파일이 암호화되지 않고 전송됩니다.");
+            }
+            if p.skip_cert_check && matches!(p.protocol, Protocol::WebDav | Protocol::Ftp) {
+                ui.colored_label(YELLOW, "주의: 인증서 검증을 건너뛰면 가짜 서버에 접속해도 알 수 없습니다. 신뢰하는 네트워크에서만 쓰세요.");
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let connected = matches!(status, Status::Connected | Status::Retrying(_));
+            if matches!(status, Status::Closing(_)) {
+                ui.add_enabled(false, egui::Button::new("해제 중..."));
+            } else if connected || matches!(status, Status::Connecting | Status::AwaitingTrust(_)) {
+                if ui.add(egui::Button::new(RichText::new("연결 해제").strong())).clicked() {
+                    do_disconnect = true;
+                }
+            } else if ui.add(egui::Button::new(RichText::new("연결").strong())).clicked() {
+                do_connect = true;
+            }
+            if let (Status::Connected, Some(d)) = (&status, drive) {
+                if ui.button("탐색기에서 열기").clicked() {
+                    let _ = std::process::Command::new("explorer.exe").arg(format!("{d}:\\")).spawn();
+                }
+            }
+            ui.label(RichText::new("●").color(Self::status_color(&status)));
+            ui.label(Self::status_text(&status, drive));
+            if matches!(status, Status::Connecting | Status::Closing(_)) {
+                ui.spinner();
+            }
+        });
+        if let Status::Error(e) = &status {
+            ui.add_space(2.0);
+            ui.colored_label(RED, e);
+        }
+
+        if changed {
+            self.dirty = true;
+        }
+        if do_connect {
+            self.flush_secrets();
+            self.save();
+            let p = self.cfg.profiles[idx].clone();
+            self.mgr.connect(p, false);
+        }
+        if do_disconnect {
+            self.mgr.disconnect(&id);
+        }
+    }
+
+    // -------------------------------------------------------------- 캐시 관리
+    /// 연결 중/재시도/해제 중이면 캐시를 건드리면 안 된다
+    fn is_locked(s: &Status) -> bool {
+        !matches!(s, Status::Idle | Status::Error(_))
+    }
+
+    fn refresh_cache_rows(&mut self) {
+        self.cache_rows = cache::all_ids().into_iter().map(|id| { let i = cache::info(&id); (id, i) }).collect();
+    }
+
+    fn ui_cache_window(&mut self, ctx: &egui::Context) {
+        if !self.show_cache {
+            return;
+        }
+        let mut open = true;
+        let mut clear_now: Vec<String> = vec![];
+        let mut ask: Option<(String, CacheInfo)> = None;
+        let mut refresh = false;
+        let rows = self.cache_rows.clone();
+        let total: u64 = rows.iter().map(|(_, i)| i.bytes).sum();
+        let name_of = |id: &str| self.cfg.profiles.iter().find(|p| p.id == id).map(|p| p.name.clone());
+        let locked_of = |id: &str| self.cfg.profiles.iter().any(|p| p.id == id && Self::is_locked(&self.mgr.status_of(id).0));
+        egui::Window::new("캐시 관리").open(&mut open).default_size([560.0, 300.0]).show(ctx, |ui| {
+            ui.label("WebDAV/FTP/SFTP 마운트가 PC에 임시로 보관하는 파일입니다. 지워도 NAS의 원본은 그대로입니다.");
+            ui.label(RichText::new("연결이 해제된 프로필만 정리할 수 있습니다.").weak());
+            ui.add_space(4.0);
+            if rows.is_empty() {
+                ui.label("정리할 캐시가 없습니다.");
+            }
+            egui::Grid::new("cache_grid").num_columns(4).spacing([14.0, 8.0]).show(ui, |ui| {
+                for (id, info) in &rows {
+                    let known = name_of(id);
+                    ui.label(match &known {
+                        Some(n) => n.clone(),
+                        None => format!("(삭제된 프로필 {})", &id[..id.len().min(8)]),
+                    });
+                    ui.label(cache::fmt_size(info.bytes));
+                    if info.dirty > 0 {
+                        ui.colored_label(RED, format!("미업로드 {}개", info.dirty));
+                    } else {
+                        ui.label("");
+                    }
+                    let locked = locked_of(id);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!locked, egui::Button::new("비우기")).clicked() {
+                            if info.dirty > 0 {
+                                ask = Some((id.clone(), info.clone()));
+                            } else {
+                                clear_now.push(id.clone());
+                            }
+                        }
+                        if locked {
+                            ui.label(RichText::new("먼저 연결을 해제해 주세요").color(YELLOW));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(format!("전체 {}", cache::fmt_size(total)));
+                if ui.button("새로고침").clicked() {
+                    refresh = true;
+                }
+                if ui.add_enabled(!rows.is_empty(), egui::Button::new("안전하게 전체 비우기")).on_hover_text("연결이 해제됐고 미업로드 파일이 없는 캐시만 지웁니다").clicked() {
+                    for (id, info) in &rows {
+                        if info.dirty == 0 && !locked_of(id) {
+                            clear_now.push(id.clone());
+                        }
+                    }
+                }
+            });
+        });
+        self.show_cache = open;
+        for id in clear_now {
+            if let Err(e) = cache::clear(&id) {
+                self.notice = e;
+            }
+            refresh = true;
+        }
+        if ask.is_some() {
+            self.confirm_clear = ask;
+        }
+        if let Some((id, info)) = self.confirm_clear.clone() {
+            egui::Window::new("미업로드 파일이 있습니다").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.colored_label(RED, format!("NAS로 올라가지 않은 파일 {}개가 이 캐시에 있습니다. 지우면 영구히 사라집니다.", info.dirty));
+                ui.label("먼저 같은 프로필로 연결해 업로드가 끝나게 한 뒤 비우는 것을 권합니다.");
+                ui.horizontal(|ui| {
+                    if ui.button("그래도 비우기").clicked() {
+                        if let Err(e) = cache::clear(&id) {
+                            self.notice = e;
+                        }
+                        self.confirm_clear = None;
+                        refresh = true;
+                    }
+                    if ui.button("취소").clicked() {
+                        self.confirm_clear = None;
+                    }
+                });
+            });
+        }
+        if refresh {
+            self.refresh_cache_rows();
+        }
+    }
+
+    // -------------------------------------------------------------- 서버 지문 확인
+    fn ui_trust_dialog(&mut self, ctx: &egui::Context) {
+        let pending: Vec<(String, String, Vec<(String, String)>)> = self
+            .cfg
+            .profiles
+            .iter()
+            .filter_map(|p| match self.mgr.status_of(&p.id).0 {
+                Status::AwaitingTrust(k) => Some((p.id.clone(), format!("{} ({}:{})", p.name, p.host, p.port), k)),
+                _ => None,
+            })
+            .collect();
+        for (id, title, keys) in pending {
+            egui::Window::new(format!("서버 지문 확인##{id}")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("{title} 에 처음 접속합니다."));
+                ui.label("아래 지문이 NAS 관리 화면(또는 관리자에게 받은 값)과 일치하는지 확인하세요.");
+                ui.add_space(4.0);
+                for (t, f) in &keys {
+                    ui.label(RichText::new(format!("{t}\n{f}")).monospace());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("신뢰하고 연결").clicked() {
+                        self.mgr.trust_and_connect(&id);
+                    }
+                    if ui.button("취소").clicked() {
+                        self.mgr.reject_trust(&id);
+                    }
+                });
+            });
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(Duration::from_millis(600));
+
+        // 트레이로 시작(--tray): eframe 이 첫 프레임 뒤에 창을 보이게 하므로, 시작 후 몇 초간 계속 숨긴다
+        if let Some(t0) = self.start_hidden {
+            if tray::TRAY_OK.load(std::sync::atomic::Ordering::SeqCst) {
+                tray::hide_main_window();
+            }
+            if t0.elapsed() > Duration::from_millis(2500) {
+                self.start_hidden = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        // 닫기 버튼: 트레이가 살아 있으면 창만 숨김
+        if ctx.input(|i| i.viewport().close_requested()) && tray::TRAY_OK.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_main_window();
+        }
+
+        egui::Panel::top("ready").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.ui_ready(ui);
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("bottom").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                let mut start = self.cfg.start_with_windows;
+                if ui.checkbox(&mut start, "Windows 시작 시 자동 실행 (트레이로 시작)").changed() {
+                    match set_autostart(start) {
+                        Ok(()) => {
+                            self.cfg.start_with_windows = start;
+                            self.save();
+                        }
+                        Err(e) => self.notice = e,
+                    }
+                }
+                if ui.button("로그 보기").clicked() {
+                    self.show_log = !self.show_log;
+                }
+                if ui.button("캐시 관리").clicked() {
+                    self.show_cache = !self.show_cache;
+                    self.refresh_cache_rows();
+                }
+                if !self.notice.is_empty() {
+                    ui.colored_label(RED, self.notice.clone());
+                    if ui.small_button("지우기").clicked() {
+                        self.notice.clear();
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("NASConnect v{}", env!("CARGO_PKG_VERSION"))).weak());
+                });
+            });
+            ui.add_space(3.0);
+        });
+
+        egui::Panel::left("list").default_size(210.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("접속 프로필").strong());
+            ui.add_space(4.0);
+            let mut clicked: Option<usize> = None;
+            egui::ScrollArea::vertical().max_height(ui.available_height() - 44.0).show(ui, |ui| {
+                for (i, p) in self.cfg.profiles.iter().enumerate() {
+                    let (st, d) = self.mgr.status_of(&p.id);
+                    let label = format!("{}  [{}]{}", if p.name.is_empty() { "(이름 없음)" } else { &p.name }, p.protocol.label(), d.map(|d| format!("  {d}:")).unwrap_or_default());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(Self::status_color(&st)));
+                        if ui.selectable_label(self.sel == Some(i), label).clicked() {
+                            clicked = Some(i);
+                        }
+                    });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("+ 추가").clicked() {
+                    self.flush_secrets();
+                    self.save();
+                    self.cfg.profiles.push(Profile::default());
+                    self.sel = Some(self.cfg.profiles.len() - 1);
+                    self.save();
+                }
+                if ui.add_enabled(self.sel.is_some(), egui::Button::new("삭제")).clicked() {
+                    if let Some(p) = self.sel.and_then(|i| self.cfg.profiles.get(i)) {
+                        self.delete_info = cache::info(&p.id);
+                    }
+                    self.confirm_delete = true;
+                }
+            });
+            if let Some(i) = clicked {
+                if self.sel != Some(i) {
+                    self.flush_secrets();
+                    if self.dirty {
+                        self.save();
+                    }
+                    self.sel = Some(i);
+                }
+            }
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.sel {
+                Some(i) if i < self.cfg.profiles.len() => self.ui_form(ui, i),
+                _ => {
+                    ui.add_space(30.0);
+                    ui.label("왼쪽 아래 [+ 추가]를 눌러 NAS 접속 프로필을 만드세요.");
+                }
+            });
+        });
+
+        // 포커스가 없을 때(입력이 끝났을 때) 변경 사항 저장
+        let no_focus = ctx.memory(|m| m.focused().is_none());
+        if no_focus && (!self.pw_buf.is_empty() || !self.keypass_buf.is_empty()) {
+            self.flush_secrets(); // 입력을 마치면 곧바로 자격 증명 관리자에 저장
+        }
+        if self.dirty && no_focus {
+            self.save();
+        }
+
+        self.ui_trust_dialog(&ctx);
+
+        if self.confirm_delete {
+            if let Some(i) = self.sel.filter(|i| *i < self.cfg.profiles.len()) {
+                let name = self.cfg.profiles[i].name.clone();
+                let id = self.cfg.profiles[i].id.clone();
+                let locked = Self::is_locked(&self.mgr.status_of(&id).0);
+                let info = self.delete_info.clone();
+                egui::Window::new("프로필 삭제").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                    ui.label(format!("'{name}' 프로필과 저장된 비밀번호를 삭제할까요?"));
+                    if info.bytes > 0 {
+                        ui.label(format!("이 프로필의 캐시({})도 함께 삭제됩니다.", cache::fmt_size(info.bytes)));
+                    }
+                    if info.dirty > 0 {
+                        ui.colored_label(RED, format!("경고: NAS로 올라가지 않은 파일 {}개가 캐시에 남아 있습니다. 삭제하면 영구히 사라집니다.\n먼저 이 프로필로 연결해 업로드가 끝난 뒤 삭제하는 것을 권합니다.", info.dirty));
+                    }
+                    if locked {
+                        ui.colored_label(RED, "먼저 연결을 해제해 주세요.");
+                    }
+                    ui.horizontal(|ui| {
+                        let label = if info.dirty > 0 { "그래도 삭제" } else { "삭제" };
+                        if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
+                            creds::delete(&creds::pw_key(&id));
+                            creds::delete(&creds::keypass_key(&id));
+                            if let Err(e) = cache::clear(&id) {
+                                self.notice = e;
+                            }
+                            self.cfg.profiles.remove(i);
+                            self.sel = if self.cfg.profiles.is_empty() { None } else { Some(i.saturating_sub(1)) };
+                            self.loaded_sel = None;
+                            self.save();
+                            self.confirm_delete = false;
+                        }
+                        if ui.button("취소").clicked() {
+                            self.confirm_delete = false;
+                        }
+                    });
+                });
+            } else {
+                self.confirm_delete = false;
+            }
+        }
+
+        self.ui_cache_window(&ctx);
+
+        if self.show_log {
+            let mut open = true;
+            egui::Window::new("로그").open(&mut open).default_size([620.0, 320.0]).show(&ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("지우기").clicked() {
+                        self.mgr.log.lock().unwrap().clear();
+                    }
+                    if ui.button("로그 폴더 열기").clicked() {
+                        let _ = std::process::Command::new("explorer.exe").arg(config::logs_dir()).spawn();
+                    }
+                });
+                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    for l in self.mgr.log.lock().unwrap().iter() {
+                        ui.label(RichText::new(l).monospace().size(12.0));
+                    }
+                });
+            });
+            self.show_log = open;
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_secrets();
+        if self.dirty {
+            self.save();
+        }
+        self.mgr.disconnect_all();
+    }
+}
+
+/// Windows 시작 프로그램 등록/해제 (현재 사용자)
+fn set_autostart(on: bool) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", KEY_WRITE)
+        .map_err(|e| format!("시작 프로그램 설정 실패: {e}"))?;
+    if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        key.set_value("NASConnect", &format!("\"{}\" --tray", exe.display())).map_err(|e| e.to_string())
+    } else {
+        match key.delete_value("NASConnect") {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_window_lists_rows_and_clear_works_headless() {
+        let base = std::env::temp_dir().join(format!("nc_ui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_root = base.join("local").join("NASConnect").join("cache");
+        let dirty_meta = cache_root.join("pdirty/vfsMeta/NC");
+        std::fs::create_dir_all(&dirty_meta).unwrap();
+        std::fs::create_dir_all(cache_root.join("pclean/vfs/NC")).unwrap();
+        std::fs::write(dirty_meta.join("a.bin"), "{\n\t\"Dirty\": true\n}\n").unwrap();
+        std::fs::write(cache_root.join("pclean/vfs/NC/b.bin"), vec![0u8; 1024 * 1024]).unwrap();
+        // 이 테스트 프로세스 안에서만 쓰는 격리 경로
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", base.join("local"));
+            std::env::set_var("NASCONNECT_DATA_DIR", base.join("data"));
+        }
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut app = App::new(ctx.clone(), Manager::new());
+        app.show_cache = true;
+        app.refresh_cache_rows();
+        assert_eq!(app.cache_rows.len(), 2);
+        let dirty = app.cache_rows.iter().find(|(id, _)| id == "pdirty").unwrap();
+        assert_eq!(dirty.1.dirty, 1);
+        let clean = app.cache_rows.iter().find(|(id, _)| id == "pclean").unwrap();
+        assert!(clean.1.bytes >= 1024 * 1024 && clean.1.dirty == 0);
+        // 프레임을 실제로 그려 본다(패닉 없이 그려져야 함). 고아 캐시이므로 비우기 버튼은 활성 상태
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_cache_window(ui.ctx()));
+        }
+        assert!(!App::is_locked(&Status::Idle) && !App::is_locked(&Status::Error("x".into())));
+        assert!(App::is_locked(&Status::Connected) && App::is_locked(&Status::Retrying(1)) && App::is_locked(&Status::Closing(2)) && App::is_locked(&Status::Connecting));
+        cache::clear("pclean").unwrap();
+        app.refresh_cache_rows();
+        assert_eq!(app.cache_rows.len(), 1);
+        assert!(cache_root.join("pdirty").exists() && !cache_root.join("pclean").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
