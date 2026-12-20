@@ -194,3 +194,50 @@ fn e2e_sftp_changed_key_and_bad_password() {
     }
     creds::delete(&creds::pw_key(&p2.id));
 }
+
+/// 표시 용량 설정이 실제 마운트된 드라이브의 총 용량에 반영되는지 (이미 설치된 rclone.exe 를 tools 에 복사해 사용)
+#[test]
+#[ignore]
+fn e2e_disk_size_setting() {
+    let base = PathBuf::from(std::env::var("NC_E2E_DIR").expect("NC_E2E_DIR"));
+    assert_eq!(config::data_dir(), base);
+    let src = PathBuf::from(std::env::var("NC_RCLONE_SRC").expect("NC_RCLONE_SRC = 기존 rclone.exe 경로"));
+    std::fs::copy(&src, rclone_exe()).expect("copy rclone");
+    let dir = base.join("served").join("ftp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _srv = Servers(vec![serve("ftp", &dir, 2121)]);
+    std::thread::sleep(Duration::from_secs(3));
+    let mgr = Manager::new();
+    for (tb, expect_tb) in [(0.0f32, 1024.0f64), (2.0, 2.0)] {
+        let mut p = Profile::default();
+        p.protocol = Protocol::Ftp;
+        p.host = "127.0.0.1".into();
+        p.port = 2121;
+        p.user = "t".into();
+        p.ftps = false;
+        p.disk_tb = tb;
+        creds::set(&creds::pw_key(&p.id), "testpw").unwrap();
+        mgr.sync_profiles(&[p.clone()]);
+        mgr.connect(p.clone(), false);
+        let t0 = Instant::now();
+        let drive = loop {
+            match mgr.status_of(&p.id) {
+                (Status::Connected, Some(d)) => break d,
+                (Status::Error(e), _) => panic!("{e}"),
+                _ => {}
+            }
+            assert!(t0.elapsed() < Duration::from_secs(40));
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &format!("[IO.DriveInfo]::new('{drive}').TotalSize / 1TB")])
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        let got: f64 = String::from_utf8_lossy(&out.stdout).trim().replace(',', ".").parse().unwrap();
+        println!("disk_tb={tb} -> 탐색기 총 용량 {got:.2} TB");
+        assert!((got - expect_tb).abs() < 0.01, "expected {expect_tb} TB, got {got}");
+        mgr.disconnect_blocking(&p.id);
+        creds::delete(&creds::pw_key(&p.id));
+    }
+}

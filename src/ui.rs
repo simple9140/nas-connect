@@ -42,6 +42,8 @@ pub struct App {
     start_hidden: Option<Instant>,
     delete_info: CacheInfo,
     show_cache: bool,
+    /// 설정 팝업(선택된 프로필 편집)
+    show_settings: bool,
     cache_rows: Vec<(String, CacheInfo)>,
     confirm_clear: Option<(String, CacheInfo)>,
     ctx: egui::Context,
@@ -90,6 +92,7 @@ impl App {
             start_hidden: std::env::args().any(|a| a == "--tray").then(Instant::now),
             delete_info: CacheInfo::default(),
             show_cache: false,
+            show_settings: false,
             cache_rows: vec![],
             confirm_clear: None,
             ctx,
@@ -305,11 +308,9 @@ impl App {
                 (a, b)
             }
         };
-        let (status, drive) = self.mgr.status_of(&id);
+        let (status, _drive) = self.mgr.status_of(&id);
         let locked = !matches!(status, Status::Idle | Status::Error(_));
         let mut changed = false;
-        let mut do_connect = false;
-        let mut do_disconnect = false;
 
         {
             let p = &mut self.cfg.profiles[idx];
@@ -432,6 +433,18 @@ impl App {
                             ui.label(RichText::new(format!("(1~{} GB)", config::MAX_CACHE_GB)).weak());
                         });
                         ui.end_row();
+
+                        ui.label("표시 용량");
+                        ui.horizontal(|ui| {
+                            let mut tb = p.disk_tb;
+                            let r = ui.add(egui::DragValue::new(&mut tb).range(0.0..=config::MAX_DISK_TB).speed(0.1).max_decimals(1).custom_formatter(|v, _| if v <= 0.0 { "자동".to_string() } else { format!("{v:.1} TB") }));
+                            if r.changed() {
+                                p.disk_tb = tb;
+                                changed = true;
+                            }
+                            ui.label(RichText::new("탐색기에 보이는 전체 용량 (0 = 자동)").weak());
+                        });
+                        ui.end_row();
                     }
 
                     ui.label("자동 연결");
@@ -440,6 +453,9 @@ impl App {
                 });
             });
 
+            if p.protocol != Protocol::Smb {
+                ui.label(RichText::new("참고: WebDAV/FTP 서버는 사용량을 알려 주지 않아 '사용 가능'이 전체 용량과 같게 보입니다. (SMB는 실제 값이 표시됩니다)").weak());
+            }
             // 경고
             if p.protocol == Protocol::Ftp && !p.ftps {
                 ui.colored_label(RED, "경고: 일반 FTP는 비밀번호와 파일이 암호화되지 않고 전송됩니다.");
@@ -453,44 +469,19 @@ impl App {
         }
 
         ui.add_space(6.0);
+        ui.separator();
         ui.horizontal(|ui| {
-            let connected = matches!(status, Status::Connected | Status::Retrying(_));
-            if matches!(status, Status::Closing(_)) {
-                ui.add_enabled(false, egui::Button::new("해제 중..."));
-            } else if connected || matches!(status, Status::Connecting | Status::AwaitingTrust(_)) {
-                if ui.add(egui::Button::new(RichText::new("연결 해제").strong())).clicked() {
-                    do_disconnect = true;
-                }
-            } else if ui.add(egui::Button::new(RichText::new("연결").strong())).clicked() {
-                do_connect = true;
+            if ui.add_enabled(!locked, egui::Button::new("이 프로필 삭제")).clicked() {
+                self.delete_info = cache::info(&id);
+                self.confirm_delete = true;
             }
-            if let (Status::Connected, Some(d)) = (&status, drive) {
-                if ui.button("탐색기에서 열기").clicked() {
-                    let _ = std::process::Command::new("explorer.exe").arg(format!("{d}:\\")).spawn();
-                }
-            }
-            ui.label(RichText::new("●").color(Self::status_color(&status)));
-            ui.label(Self::status_text(&status, drive));
-            if matches!(status, Status::Connecting | Status::Closing(_)) {
-                ui.spinner();
+            if locked {
+                ui.label(RichText::new("연결 중에는 설정을 바꿀 수 없습니다. 먼저 연결을 해제해 주세요.").color(YELLOW));
             }
         });
-        if let Status::Error(e) = &status {
-            ui.add_space(2.0);
-            ui.colored_label(RED, e);
-        }
 
         if changed {
             self.dirty = true;
-        }
-        if do_connect {
-            self.flush_secrets();
-            self.save();
-            let p = self.cfg.profiles[idx].clone();
-            self.mgr.connect(p, false);
-        }
-        if do_disconnect {
-            self.mgr.disconnect(&id);
         }
     }
 
@@ -695,59 +686,124 @@ impl eframe::App for App {
             ui.add_space(3.0);
         });
 
-        egui::Panel::left("list").default_size(210.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("접속 프로필").strong());
-            ui.add_space(4.0);
-            let mut clicked: Option<usize> = None;
-            egui::ScrollArea::vertical().max_height(ui.available_height() - 44.0).show(ui, |ui| {
+        let mut act_add = false;
+        let mut act_connect: Option<usize> = None;
+        let mut act_disconnect: Option<String> = None;
+        let mut act_settings: Option<usize> = None;
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("접속 프로필").strong().size(16.0));
+                if ui.button("+ 추가").clicked() {
+                    act_add = true;
+                }
+            });
+            ui.separator();
+            if self.cfg.profiles.is_empty() {
+                ui.add_space(30.0);
+                ui.label("위의 [+ 추가]를 눌러 NAS 접속 프로필을 만드세요.");
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, p) in self.cfg.profiles.iter().enumerate() {
                     let (st, d) = self.mgr.status_of(&p.id);
-                    let label = format!("{}  [{}]{}", if p.name.is_empty() { "(이름 없음)" } else { &p.name }, p.protocol.label(), d.map(|d| format!("  {d}:")).unwrap_or_default());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").color(Self::status_color(&st)));
-                        if ui.selectable_label(self.sel == Some(i), label).clicked() {
-                            clicked = Some(i);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").color(Self::status_color(&st)).size(18.0));
+                            ui.vertical(|ui| {
+                                let name = if p.name.is_empty() { "(이름 없음)" } else { &p.name };
+                                ui.label(RichText::new(format!("{name}  [{}]", p.protocol.label())).strong().size(15.0));
+                                ui.label(RichText::new(Self::status_text(&st, d)).weak());
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("설정").clicked() {
+                                    act_settings = Some(i);
+                                }
+                                match &st {
+                                    Status::Closing(_) => {
+                                        ui.add_enabled(false, egui::Button::new("해제 중..."));
+                                        ui.spinner();
+                                    }
+                                    Status::Connected | Status::Retrying(_) | Status::Connecting | Status::AwaitingTrust(_) => {
+                                        if ui.add(egui::Button::new(RichText::new("연결 해제").strong())).clicked() {
+                                            act_disconnect = Some(p.id.clone());
+                                        }
+                                        if matches!(st, Status::Connecting) {
+                                            ui.spinner();
+                                        }
+                                    }
+                                    _ => {
+                                        if ui.add(egui::Button::new(RichText::new("연결").strong())).clicked() {
+                                            act_connect = Some(i);
+                                        }
+                                    }
+                                }
+                                if let (Status::Connected, Some(d)) = (&st, d) {
+                                    if ui.button("탐색기에서 열기").clicked() {
+                                        let _ = std::process::Command::new("explorer.exe").arg(format!("{d}:\\")).spawn();
+                                    }
+                                }
+                            });
+                        });
+                        if let Status::Error(e) = &st {
+                            ui.colored_label(RED, e);
                         }
                     });
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("+ 추가").clicked() {
-                    self.flush_secrets();
-                    self.save();
-                    self.cfg.profiles.push(Profile::default());
-                    self.sel = Some(self.cfg.profiles.len() - 1);
-                    self.save();
-                }
-                if ui.add_enabled(self.sel.is_some(), egui::Button::new("삭제")).clicked() {
-                    if let Some(p) = self.sel.and_then(|i| self.cfg.profiles.get(i)) {
-                        self.delete_info = cache::info(&p.id);
-                    }
-                    self.confirm_delete = true;
-                }
-            });
-            if let Some(i) = clicked {
-                if self.sel != Some(i) {
-                    self.flush_secrets();
-                    if self.dirty {
-                        self.save();
-                    }
-                    self.sel = Some(i);
-                }
-            }
         });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.sel {
-                Some(i) if i < self.cfg.profiles.len() => self.ui_form(ui, i),
-                _ => {
-                    ui.add_space(30.0);
-                    ui.label("왼쪽 아래 [+ 추가]를 눌러 NAS 접속 프로필을 만드세요.");
+        if act_add {
+            self.flush_secrets();
+            self.save();
+            self.cfg.profiles.push(Profile::default());
+            self.sel = Some(self.cfg.profiles.len() - 1);
+            self.show_settings = true;
+            self.save();
+        }
+        if let Some(i) = act_settings {
+            self.flush_secrets();
+            if self.dirty {
+                self.save();
+            }
+            self.sel = Some(i);
+            self.show_settings = true;
+        }
+        if let Some(i) = act_connect {
+            self.flush_secrets();
+            self.save();
+            if let Some(p) = self.cfg.profiles.get(i).cloned() {
+                self.mgr.connect(p, false);
+            }
+        }
+        if let Some(id) = act_disconnect {
+            self.mgr.disconnect(&id);
+        }
+
+        // 설정 팝업
+        if self.show_settings {
+            match self.sel.filter(|i| *i < self.cfg.profiles.len()) {
+                Some(i) => {
+                    let mut open = true;
+                    let title = {
+                        let n = &self.cfg.profiles[i].name;
+                        format!("프로필 설정 - {}", if n.is_empty() { "(이름 없음)" } else { n })
+                    };
+                    #[allow(deprecated)]
+                    let win = egui::Window::new(title).id(egui::Id::new("settings_popup")).open(&mut open).collapsible(false).default_size([540.0, 640.0]).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center());
+                    win.show(&ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.ui_form(ui, i));
+                    });
+                    if !open {
+                        self.show_settings = false;
+                        self.flush_secrets();
+                        if self.dirty {
+                            self.save();
+                        }
+                    }
                 }
-            });
-        });
+                None => self.show_settings = false,
+            }
+        }
 
         // 포커스가 없을 때(입력이 끝났을 때) 변경 사항 저장
         let no_focus = ctx.memory(|m| m.focused().is_none());
@@ -787,6 +843,7 @@ impl eframe::App for App {
                             }
                             self.cfg.profiles.remove(i);
                             self.sel = if self.cfg.profiles.is_empty() { None } else { Some(i.saturating_sub(1)) };
+                            self.show_settings = false;
                             self.loaded_sel = None;
                             self.save();
                             self.confirm_delete = false;

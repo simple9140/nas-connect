@@ -45,6 +45,8 @@ pub struct Profile {
     pub drive: String,
     pub auto_connect: bool,
     pub cache_gb: u32,
+    /// 탐색기에 표시할 전체 용량(TB). 0 = 자동(서버가 알려 주는 값, 없으면 rclone 기본 1PB)
+    pub disk_tb: f32,
     // SFTP
     pub use_key: bool,
     pub key_file: String,
@@ -68,6 +70,7 @@ impl Default for Profile {
             drive: String::new(),
             auto_connect: false,
             cache_gb: 10,
+            disk_tb: 0.0,
             use_key: false,
             key_file: String::new(),
             ftps: true,
@@ -83,6 +86,9 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     pub start_with_windows: bool,
 }
+
+/// 표시 용량 상한(TB)
+pub const MAX_DISK_TB: f32 = 1000.0;
 
 /// 캐시 크기 상한(GB)
 pub const MAX_CACHE_GB: u32 = 10;
@@ -147,6 +153,7 @@ pub fn load() -> Config {
     // 예전 설정 파일에 상한을 넘는 값이 있어도 상한으로 맞춘다
     for p in &mut cfg.profiles {
         p.cache_gb = p.cache_gb.clamp(1, MAX_CACHE_GB);
+        p.disk_tb = if p.disk_tb.is_finite() { p.disk_tb.clamp(0.0, MAX_DISK_TB) } else { 0.0 };
     }
     cfg
 }

@@ -453,6 +453,9 @@ impl Manager {
             .arg("--log-file")
             .arg(&log_path)
             .args(["--log-level", "INFO"]);
+        if let Some(sz) = disk_size_arg(p) {
+            cmd.args(["--vfs-disk-space-total-size", &sz]);
+        }
         if p.skip_cert_check && matches!(p.protocol, Protocol::WebDav | Protocol::Ftp) {
             cmd.arg("--no-check-certificate");
         }
@@ -662,6 +665,15 @@ fn bind_to_job(child: &Child) {
     }
 }
 
+/// 탐색기에 보일 전체 용량 인자 (예: "8192G"). 0 이하면 지정하지 않는다.
+fn disk_size_arg(p: &Profile) -> Option<String> {
+    if !p.disk_tb.is_finite() || p.disk_tb <= 0.0 {
+        return None;
+    }
+    let gb = (p.disk_tb.min(config::MAX_DISK_TB) as f64 * 1024.0).round() as u64;
+    (gb > 0).then(|| format!("{gb}G"))
+}
+
 fn random_secret() -> String {
     use sha2::{Digest, Sha256};
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -782,6 +794,20 @@ mod tests {
         let r = smb_connect(&p, 'Y');
         assert!(r.is_err());
         println!("SMB error: {}", r.unwrap_err());
+    }
+
+    #[test]
+    fn disk_size_arg_formats_and_clamps() {
+        let mut p = Profile::default();
+        assert_eq!(disk_size_arg(&p), None);
+        p.disk_tb = 8.0;
+        assert_eq!(disk_size_arg(&p).as_deref(), Some("8192G"));
+        p.disk_tb = 0.5;
+        assert_eq!(disk_size_arg(&p).as_deref(), Some("512G"));
+        p.disk_tb = 99999.0;
+        assert_eq!(disk_size_arg(&p).as_deref(), Some("1024000G"));
+        p.disk_tb = f32::NAN;
+        assert_eq!(disk_size_arg(&p), None);
     }
 
     #[test]
