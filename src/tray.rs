@@ -78,6 +78,15 @@ fn toggle_main_window() {
 
 pub fn spawn(mgr: Arc<Manager>) {
     std::thread::spawn(move || {
+        // 메인 창은 시스템 DPI 인식(모니터 경계 이동 문제 우회)이지만, 트레이 창과 메뉴는
+        // 모니터별(PerMonitorV2) 좌표로 동작해야 메뉴가 클릭한 자리에 뜬다.
+        unsafe {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(ctx: isize) -> isize;
+            }
+            SetThreadDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        }
         let menu = Menu::new();
         let open = MenuItem::new("창 열기", true, None);
         let quit = MenuItem::new("종료 (모든 연결 해제)", true, None);
