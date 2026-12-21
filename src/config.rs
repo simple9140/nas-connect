@@ -46,6 +46,8 @@ pub struct Profile {
     pub auto_connect: bool,
     /// 목록에서 묶어 보여 줄 그룹 이름(예: 회사, 집). 비어 있으면 그룹 없음
     pub group: String,
+    /// 자유 메모(여러 줄 가능)
+    pub memo: String,
     pub cache_gb: u32,
     /// 탐색기에 표시할 전체 용량(TB). 0 = 자동(서버가 알려 주는 값, 없으면 rclone 기본 1PB)
     pub disk_tb: f32,
@@ -72,6 +74,7 @@ impl Default for Profile {
             drive: String::new(),
             auto_connect: false,
             group: String::new(),
+            memo: String::new(),
             cache_gb: 10,
             disk_tb: 0.0,
             use_key: false,
@@ -314,6 +317,7 @@ mod tests {
     fn old_profiles_json_without_group_loads() {
         let c: Config = serde_json::from_str(r#"{"profiles":[{"id":"p1","name":"옛날"}],"start_with_windows":false}"#).unwrap();
         assert_eq!(c.profiles[0].group, "");
+        assert_eq!(c.profiles[0].memo, "");
         assert!(c.collapsed_groups.is_empty());
     }
 }

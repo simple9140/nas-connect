@@ -552,6 +552,12 @@ impl App {
                     ui.label("자동 연결");
                     changed |= ui.checkbox(&mut p.auto_connect, "프로그램이 시작되면 자동으로 연결").changed();
                     ui.end_row();
+
+                    ui.label("메모");
+                    changed |= ui
+                        .add(egui::TextEdit::multiline(&mut p.memo).desired_rows(3).desired_width(380.0).hint_text("예: 회사 안에서만 접속됨, 사무실 NAS"))
+                        .changed();
+                    ui.end_row();
                 });
             });
 

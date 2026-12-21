@@ -50,6 +50,16 @@ fn main() {
         res.set_icon(ico_path.to_str().unwrap());
         res.set("ProductName", "NASConnect");
         res.set("FileDescription", "NASConnect - NAS 마운트 도구");
+        // 시스템 DPI 인식: 모니터마다 배율이 달라도 경계를 넘을 때 창 크기 재계산이 없게 한다
+        res.set_manifest(
+            r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+    </windowsSettings>
+  </application>
+</assembly>"#,
+        );
         if let Err(e) = res.compile() {
             println!("cargo:warning=아이콘 리소스를 넣지 못했습니다: {e}");
         }
