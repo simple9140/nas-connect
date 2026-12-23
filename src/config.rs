@@ -198,6 +198,13 @@ pub fn data_dir() -> PathBuf {
         let _ = std::fs::create_dir_all(&d);
         return d;
     }
+    // 한 번 정하면 실행 중에는 바꾸지 않는다. 백신 등으로 쓰기 확인이 한 번 실패했을 때
+    // 다른 폴더에서 빈 설정을 읽거나 엉뚱한 곳에 저장하는 일을 막는다.
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(pick_data_dir).clone()
+}
+
+fn pick_data_dir() -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))

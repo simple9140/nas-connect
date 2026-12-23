@@ -1,4 +1,5 @@
 //! 마운트 엔진: SMB 는 Windows 네이티브(WNet), WebDAV/FTP/SFTP 는 rclone mount (WinFsp).
+use crate::cache;
 use crate::config::{self, Profile, Protocol};
 use crate::creds;
 use crate::hostkey::{self, HostKeyState, ScannedKey};
@@ -7,6 +8,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::NO_ERROR;
@@ -54,6 +56,14 @@ pub struct MountInfo {
     child: Option<Child>,
     rc: Option<(u16, String)>,
     want: bool,
+    /// 연결/해제할 때마다 바뀌는 번호. 이전 시도의 작업 스레드가 새 상태를 건드리지 못하게 한다.
+    attempt: u64,
+    /// 같은 프로필의 마운트 작업과 캐시 삭제가 겹치지 않게 하는 잠금 (`mounts` 를 잠근 채로 잡지 말 것)
+    op: Arc<Mutex<()>>,
+    /// 해제할 때 업로드(또는 열린 파일)를 기다리지 않는다
+    force: bool,
+    /// SMB 응답 확인이 연속으로 실패한 횟수
+    smb_fails: u8,
     /// 연결 시도 중 미리 잡아 둔 드라이브 문자(동시에 연결할 때 같은 문자를 고르지 않도록)
     reserved: Option<char>,
     next_retry: Option<Instant>,
@@ -71,6 +81,10 @@ impl MountInfo {
             child: None,
             rc: None,
             want: false,
+            attempt: 0,
+            op: Arc::default(),
+            force: false,
+            smb_fails: 0,
             reserved: None,
             next_retry: None,
             retries: 0,
@@ -84,6 +98,12 @@ impl MountInfo {
 pub struct Manager {
     pub mounts: Mutex<HashMap<String, MountInfo>>,
     pub log: Mutex<Vec<String>>,
+    /// 화면에 창으로 알려야 하는 내용
+    alerts: Mutex<Vec<String>>,
+    /// 열린 파일이 있어 해제하지 못한 SMB 프로필 (사용자에게 강제로 끊을지 묻는다)
+    busy_smb: Mutex<Vec<String>>,
+    next_attempt: AtomicU64,
+    quitting: AtomicBool,
 }
 
 // ---------------------------------------------------------------- 로그
@@ -116,13 +136,13 @@ impl Manager {
         let mut m = self.mounts.lock().unwrap();
         for p in profiles {
             m.entry(p.id.clone()).and_modify(|i| {
-                if !i.want && i.child.is_none() {
+                if !i.want && i.status.is_free() {
                     i.profile = p.clone();
                 }
             }).or_insert_with(|| MountInfo::new(p.clone()));
         }
         let ids: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
-        m.retain(|k, v| ids.contains(k) || v.want);
+        m.retain(|k, v| ids.contains(k) || v.want || !v.status.is_free());
     }
 
     pub fn status_of(&self, id: &str) -> (Status, Option<char>) {
@@ -151,9 +171,49 @@ impl Manager {
         }
     }
 
+    fn new_attempt(&self) -> u64 {
+        self.next_attempt.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn alert(&self, msg: String) {
+        self.alerts.lock().unwrap().push(msg);
+    }
+
+    pub fn take_alerts(&self) -> Vec<String> {
+        std::mem::take(&mut *self.alerts.lock().unwrap())
+    }
+
+    /// 열린 파일 때문에 해제하지 못한 SMB 프로필 id
+    pub fn busy_smb(&self) -> Option<String> {
+        self.busy_smb.lock().unwrap().first().cloned()
+    }
+
+    pub fn dismiss_busy_smb(&self, id: &str) {
+        self.busy_smb.lock().unwrap().retain(|x| x != id);
+    }
+
+    /// 프로필의 작업 잠금. 프로필을 목록에서 지운 뒤에도 진행 중이던 작업이 끝나길 기다릴 때 쓴다.
+    pub fn op_lock(&self, id: &str) -> Option<Arc<Mutex<()>>> {
+        self.mounts.lock().unwrap().get(id).map(|i| i.op.clone())
+    }
+
+    /// 마운트되지 않은 프로필의 캐시를 다루는 동안 새 연결이 시작되지 않게 하고 `f` 를 실행한다. 사용 중이면 None.
+    pub fn with_unmounted<T>(&self, id: &str, f: impl FnOnce() -> T) -> Option<T> {
+        let op = self.op_lock(id);
+        let _guard = op.as_ref().map(|o| o.lock().unwrap_or_else(|e| e.into_inner()));
+        if !self.status_of(id).0.is_free() {
+            return None;
+        }
+        Some(f())
+    }
+
     // ------------------------------------------------------------ 연결
     /// auto=true 이면 첫 실패도 재시도 경로를 탄다(로그인 직후 네트워크가 아직 안 올라온 경우 대비)
     pub fn connect(self: &Arc<Self>, profile: Profile, auto: bool) {
+        if self.is_quitting() {
+            return;
+        }
+        let attempt;
         {
             let mut m = self.mounts.lock().unwrap();
             let e = m.entry(profile.id.clone()).or_insert_with(|| MountInfo::new(profile.clone()));
@@ -162,17 +222,24 @@ impl Manager {
             }
             e.profile = profile.clone();
             e.want = true;
+            e.force = false;
             e.retries = 0;
             e.next_retry = None;
+            attempt = self.new_attempt();
+            e.attempt = attempt;
             e.status = if auto { Status::WaitingNetwork(NET_WAIT_SECS) } else { Status::Connecting };
         }
         let me = self.clone();
-        std::thread::spawn(move || me.connect_worker(profile, auto, auto));
+        std::thread::spawn(move || me.connect_worker(profile, attempt, auto, auto));
     }
 
     /// 서버가 응답하는지 먼저 확인(최대 2초)하고, 응답이 있을 때만 연결한다.
     /// 응답이 없으면 오류로 만들지 않고 '응답 없음 - 건너뜀' 상태로 둔다. ([모두 연결]/[그룹 연결]용)
     pub fn connect_checked(self: &Arc<Self>, profile: Profile) {
+        if self.is_quitting() {
+            return;
+        }
+        let attempt;
         {
             let mut m = self.mounts.lock().unwrap();
             let e = m.entry(profile.id.clone()).or_insert_with(|| MountInfo::new(profile.clone()));
@@ -181,138 +248,164 @@ impl Manager {
             }
             e.profile = profile.clone();
             e.want = true;
+            e.force = false;
             e.retries = 0;
             e.next_retry = None;
+            attempt = self.new_attempt();
+            e.attempt = attempt;
             e.status = Status::Connecting;
         }
         let me = self.clone();
         std::thread::spawn(move || {
             if !profile.host.trim().is_empty() && !host_reachable(&profile) {
                 me.log(format!("[{}] 서버가 응답하지 않아 건너뜁니다.", profile.name));
-                if let Some(i) = me.mounts.lock().unwrap().get_mut(&profile.id) {
-                    if i.want {
-                        i.want = false;
-                        i.status = Status::Unreachable;
-                    }
-                }
+                me.update(&profile.id, attempt, |i| {
+                    i.want = false;
+                    i.status = Status::Unreachable;
+                });
                 return;
             }
-            me.connect_worker(profile, false, false);
+            me.connect_worker(profile, attempt, false, false);
         });
     }
 
+    /// 이 시도가 아직 유효할 때만(그 뒤에 해제/재연결/삭제되지 않았을 때만) 상태를 바꾼다. 바꿨으면 true.
+    fn update(&self, id: &str, attempt: u64, f: impl FnOnce(&mut MountInfo)) -> bool {
+        match self.mounts.lock().unwrap().get_mut(id) {
+            Some(i) if i.want && i.attempt == attempt => {
+                f(i);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `wait_net`: 시작할 때 자동 연결이면 먼저 NAS 가 응답할 때까지 기다린다
-    fn connect_worker(self: &Arc<Self>, p: Profile, is_retry: bool, wait_net: bool) {
-        if wait_net && !self.wait_for_network(&p) {
+    fn connect_worker(self: &Arc<Self>, p: Profile, attempt: u64, is_retry: bool, wait_net: bool) {
+        if wait_net && !self.wait_for_network(&p, attempt) {
             return; // 사용자가 해제했거나, 서버가 응답하지 않아 연결하지 않음
         }
+        let Some(op) = self.mounts.lock().unwrap().get(&p.id).map(|i| i.op.clone()) else { return };
+        // 취소된 이전 시도가 드라이브를 정리하거나 캐시를 지우는 중이면 끝날 때까지 기다린다
+        let guard = op.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_current(&p.id, attempt) {
+            return;
+        }
         self.log(format!("[{}] 연결 시도 ({})", p.name, p.protocol.label()));
-        let result = self.do_connect(&p);
+        let result = self.do_connect(&p, attempt);
         if let Some(i) = self.mounts.lock().unwrap().get_mut(&p.id) {
             i.reserved = None;
         }
         match result {
             Ok(Some((drive, child, rc))) => {
-                let mut m = self.mounts.lock().unwrap();
-                if let Some(i) = m.get_mut(&p.id) {
-                    if i.want {
-                        i.status = Status::Connected;
-                        i.drive = Some(drive);
-                        i.child = child;
-                        i.rc = rc;
-                        i.retries = 0;
-                        drop(m);
-                        self.log(format!("[{}] 연결됨 → {}:", p.name, drive));
-                    } else {
-                        drop(m);
-                        // 연결 중에 사용자가 해제를 눌렀음
-                        if let Some(mut c) = child {
-                            let _ = c.kill();
-                        }
-                        if p.protocol == Protocol::Smb {
-                            smb_disconnect(drive);
-                        }
+                let mut child = child;
+                let rc_for_cache = rc.clone();
+                let ok = self.update(&p.id, attempt, |i| {
+                    i.status = Status::Connected;
+                    i.drive = Some(drive);
+                    i.child = child.take();
+                    i.rc = rc;
+                    i.retries = 0;
+                    i.smb_fails = 0;
+                    i.last_smb_check = Instant::now();
+                });
+                if ok {
+                    self.log(format!("[{}] 연결됨 → {}:", p.name, drive));
+                    drop(guard);
+                    if let Some((port, pass)) = rc_for_cache {
+                        self.tidy_old_cache(&p, port, &pass);
+                    }
+                } else {
+                    // 연결 중에 해제/재연결/삭제됨: 방금 만든 드라이브를 되돌린다
+                    if let Some(mut c) = child {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    if p.protocol == Protocol::Smb {
+                        let _ = smb_disconnect(drive, true);
                     }
                 }
             }
-            Ok(None) => {} // 사용자 확인 대기 상태로 전환됨
+            Ok(None) => {} // 사용자 확인 대기 상태로 전환됨(또는 취소됨)
             Err(e) => {
-                self.log(format!("[{}] 연결 실패: {}", p.name, e));
-                let mut m = self.mounts.lock().unwrap();
-                if let Some(i) = m.get_mut(&p.id) {
-                    if is_retry && i.want && i.retries < MAX_RETRIES {
+                let shown = self.update(&p.id, attempt, |i| {
+                    if is_retry && i.retries < MAX_RETRIES {
                         i.retries += 1;
                         i.status = Status::Retrying(i.retries);
                         i.next_retry = Some(Instant::now() + RETRY_INTERVAL);
                     } else {
-                        i.status = Status::Error(e);
+                        i.status = Status::Error(e.clone());
                         i.want = false;
                     }
+                });
+                if shown {
+                    self.log(format!("[{}] 연결 실패: {}", p.name, e));
                 }
             }
+        }
+    }
+
+    /// 지금 쓰는 캐시 폴더가 아닌 예전 폴더를 정리한다. 모두 올라간 것이 확실할 때만 지우고, 아니면 알린다.
+    /// (rclone 은 접속 설정이 바뀌면 캐시 폴더를 새로 만들고 예전 것은 다시 쓰지 않는다)
+    fn tidy_old_cache(&self, p: &Profile, port: u16, pass: &str) {
+        let Some(current) = rc_cache_folder(port, pass) else { return };
+        let left = cache::remove_uploaded_except(&p.id, &current);
+        if left > 0 {
+            self.log(format!("[{}] 예전 캐시에 올라가지 않은 파일이 있을 수 있는 폴더 {left}개를 남겨 두었습니다.", p.name));
+            self.alert(format!(
+                "'{}' 프로필의 예전 접속 설정으로 저장하다가 NAS로 올라가지 않은 파일이 이 PC에 남아 있을 수 있습니다.\n[캐시 관리]의 [폴더 열기]에서 확인하고, 필요한 파일은 직접 NAS로 복사해 주세요.",
+                p.name
+            ));
         }
     }
 
     /// NAS 가 응답할 때까지 최대 NET_WAIT_SECS 초 기다린다. 이미 응답하면 바로 돌아온다.
     /// 기다리는 중 사용자가 해제하거나, 시간이 지나도 응답이 없으면 false(응답 없음 상태로 멈춤).
-    fn wait_for_network(&self, p: &Profile) -> bool {
-        self.wait_for_network_secs(p, NET_WAIT_SECS)
+    fn wait_for_network(&self, p: &Profile, attempt: u64) -> bool {
+        self.wait_for_network_secs(p, attempt, NET_WAIT_SECS)
     }
 
-    fn wait_for_network_secs(&self, p: &Profile, secs: u32) -> bool {
+    fn wait_for_network_secs(&self, p: &Profile, attempt: u64, secs: u32) -> bool {
         if p.host.trim().is_empty() {
-            self.set_status_if_wanted(&p.id, Status::Connecting);
-            return true;
+            return self.update(&p.id, attempt, |i| i.status = Status::Connecting);
         }
         let deadline = Instant::now() + Duration::from_secs(secs as u64);
         let mut logged = false;
         loop {
-            if !self.is_wanted(&p.id) {
+            if !self.is_current(&p.id, attempt) {
                 return false;
             }
             if host_reachable(p) {
                 if logged {
                     self.log(format!("[{}] 네트워크 응답 확인, 연결합니다.", p.name));
                 }
-                self.set_status_if_wanted(&p.id, Status::Connecting);
-                return true;
+                return self.update(&p.id, attempt, |i| i.status = Status::Connecting);
             }
             let left = deadline.saturating_duration_since(Instant::now()).as_secs() as u32;
             if left == 0 {
                 // 오류로 만들지 않는다: 집/회사처럼 장소에 따라 접속이 안 되는 NAS 일 수 있다
                 self.log(format!("[{}] {}초 동안 서버 응답이 없어 연결하지 않습니다.", p.name, secs));
-                if let Some(i) = self.mounts.lock().unwrap().get_mut(&p.id) {
-                    if i.want {
-                        i.want = false;
-                        i.status = Status::Unreachable;
-                    }
-                }
+                self.update(&p.id, attempt, |i| {
+                    i.want = false;
+                    i.status = Status::Unreachable;
+                });
                 return false;
             }
             if !logged {
                 self.log(format!("[{}] NAS 응답을 기다리는 중 (최대 {}초)", p.name, NET_WAIT_SECS));
                 logged = true;
             }
-            self.set_status_if_wanted(&p.id, Status::WaitingNetwork(left));
+            self.update(&p.id, attempt, |i| i.status = Status::WaitingNetwork(left));
             std::thread::sleep(NET_POLL);
         }
     }
 
-    fn is_wanted(&self, id: &str) -> bool {
-        self.mounts.lock().unwrap().get(id).map(|i| i.want).unwrap_or(false)
-    }
-
-    /// 사용자가 이미 해제했다면(want=false) 상태를 덮어쓰지 않는다
-    fn set_status_if_wanted(&self, id: &str, s: Status) {
-        if let Some(i) = self.mounts.lock().unwrap().get_mut(id) {
-            if i.want {
-                i.status = s;
-            }
-        }
+    fn is_current(&self, id: &str, attempt: u64) -> bool {
+        self.mounts.lock().unwrap().get(id).is_some_and(|i| i.want && i.attempt == attempt)
     }
 
     /// Ok(Some) 연결됨, Ok(None) 사용자 확인 대기, Err 실패
-    fn do_connect(self: &Arc<Self>, p: &Profile) -> Result<Option<(char, Option<Child>, Option<(u16, String)>)>, String> {
+    fn do_connect(self: &Arc<Self>, p: &Profile, attempt: u64) -> Result<Option<(char, Option<Child>, Option<(u16, String)>)>, String> {
         if p.host.trim().is_empty() {
             return Err("호스트(주소)를 입력해 주세요.".into());
         }
@@ -331,16 +424,15 @@ impl Manager {
                         }
                         HostKeyState::Unknown(keys) => {
                             let shown = keys.iter().map(|k| (k.key_type.clone(), k.fingerprint.clone())).collect();
-                            let mut m = self.mounts.lock().unwrap();
-                            if let Some(i) = m.get_mut(&p.id) {
+                            self.update(&p.id, attempt, |i| {
                                 i.pending_keys = keys;
                                 i.status = Status::AwaitingTrust(shown);
-                            }
+                            });
                             return Ok(None);
                         }
                     }
                 }
-                let (child, rc) = self.start_rclone(p, drive)?;
+                let (child, rc) = self.start_rclone(p, drive, attempt)?;
                 Ok(Some((drive, Some(child), Some(rc))))
             }
         }
@@ -348,19 +440,25 @@ impl Manager {
 
     /// 사용자가 서버 지문을 신뢰함 → 저장 후 이어서 연결
     pub fn trust_and_connect(self: &Arc<Self>, id: &str) {
-        let (keys, profile) = {
+        let (keys, profile, attempt) = {
             let mut m = self.mounts.lock().unwrap();
             let Some(i) = m.get_mut(id) else { return };
+            if !matches!(i.status, Status::AwaitingTrust(_)) {
+                return;
+            }
             i.status = Status::Connecting;
-            (std::mem::take(&mut i.pending_keys), i.profile.clone())
+            (std::mem::take(&mut i.pending_keys), i.profile.clone(), i.attempt)
         };
         if let Err(e) = hostkey::trust(&keys) {
-            self.set_status(id, Status::Error(e));
+            self.update(id, attempt, |i| {
+                i.want = false;
+                i.status = Status::Error(e);
+            });
             return;
         }
         self.log(format!("[{}] 서버 지문을 신뢰 목록에 저장했습니다.", profile.name));
         let me = self.clone();
-        std::thread::spawn(move || me.connect_worker(profile, false, false));
+        std::thread::spawn(move || me.connect_worker(profile, attempt, false, false));
     }
 
     pub fn reject_trust(&self, id: &str) {
@@ -373,59 +471,53 @@ impl Manager {
     }
 
     // ------------------------------------------------------------ 해제
-    /// 비동기 해제: rclone 은 대기 중인 업로드가 끝날 때까지 기다린 뒤 종료한다.
+    /// 비동기 해제: rclone 은 대기 중인 업로드가 끝날 때까지 기다린 뒤 종료한다. 화면을 멈추지 않는다.
     pub fn disconnect(self: &Arc<Self>, id: &str) {
-        let me = self.clone();
-        let id = id.to_string();
-        // 먼저 상태를 바꿔 UI 가 즉시 반응하게 한다
-        let needs_wait = {
-            let mut m = self.mounts.lock().unwrap();
-            match m.get_mut(&id) {
-                Some(i) => {
-                    i.want = false;
-                    i.next_retry = None;
-                    if i.child.is_some() {
-                        i.status = Status::Closing(0);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => return,
-            }
-        };
-        if needs_wait {
-            std::thread::spawn(move || me.disconnect_blocking(&id));
-        } else {
-            self.disconnect_blocking(&id);
-        }
+        self.start_disconnect(id, false);
     }
 
-    /// 동기 해제 (종료 시에도 사용). 업로드 대기는 최대 2분.
-    pub fn disconnect_blocking(&self, id: &str) {
+    /// 기다리지 않고 해제: 남은 업로드는 다음에 연결할 때 이어지고, SMB 는 열린 파일을 강제로 닫는다.
+    pub fn force_disconnect(self: &Arc<Self>, id: &str) {
+        self.start_disconnect(id, true);
+    }
+
+    fn start_disconnect(self: &Arc<Self>, id: &str, force: bool) {
+        self.dismiss_busy_smb(id);
+        {
+            let mut m = self.mounts.lock().unwrap();
+            let Some(i) = m.get_mut(id) else { return };
+            i.force |= force;
+            if matches!(i.status, Status::Closing(_)) {
+                return; // 이미 해제 중(기다리지 말라는 표시만 전달)
+            }
+            i.want = false;
+            i.next_retry = None;
+            i.pending_keys.clear();
+            i.attempt = self.new_attempt(); // 진행 중인 연결 시도를 무효로 만든다
+            if i.child.is_none() && i.drive.is_none() {
+                i.status = Status::Idle;
+                return;
+            }
+            i.status = Status::Closing(0);
+        }
+        let me = self.clone();
+        let id = id.to_string();
+        std::thread::spawn(move || me.finish_disconnect(&id));
+    }
+
+    fn is_forced(&self, id: &str) -> bool {
+        self.mounts.lock().unwrap().get(id).is_some_and(|i| i.force)
+    }
+
+    fn finish_disconnect(&self, id: &str) {
         let (child, rc, drive, proto, name) = {
             let mut m = self.mounts.lock().unwrap();
             let Some(i) = m.get_mut(id) else { return };
-            i.want = false;
-            i.next_retry = None;
-            (i.child.take(), i.rc.take(), i.drive.take(), i.profile.protocol, i.profile.name.clone())
+            (i.child.take(), i.rc.take(), i.drive, i.profile.protocol, i.profile.name.clone())
         };
         if let Some(mut c) = child {
             if let Some((port, pass)) = &rc {
-                let deadline = Instant::now() + Duration::from_secs(120);
-                loop {
-                    match rc_queue_len(*port, pass) {
-                        Some(0) | None => break,
-                        Some(n) => {
-                            self.set_status(id, Status::Closing(n));
-                            if Instant::now() > deadline {
-                                self.log(format!("[{name}] 업로드 대기 시간 초과: {n}개가 아직 올라가지 않았습니다."));
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
-                    }
-                }
+                self.wait_uploads(id, &mut c, *port, pass);
                 rc_call(*port, pass, "core/quit");
                 let t0 = Instant::now();
                 while t0.elapsed() < Duration::from_secs(10) {
@@ -439,21 +531,105 @@ impl Manager {
                 let _ = c.kill();
             }
             let _ = c.wait();
-        }
-        if let Some(d) = drive {
-            if proto == Protocol::Smb {
-                smb_disconnect(d);
+            let dirty = cache::info(id).dirty;
+            if dirty > 0 {
+                self.log(format!("[{name}] 올라가지 않은 파일 {dirty}개가 이 PC에 남아 있습니다."));
+                self.alert(format!("'{name}': NAS로 올라가지 않은 파일 {dirty}개가 이 PC에 남아 있습니다.\n같은 설정으로 다시 연결하면 이어서 올립니다. 그 전에는 캐시를 비우지 마세요."));
+            }
+        } else if let (Some(d), Protocol::Smb) = (drive, proto) {
+            if !smb_disconnect(d, self.is_forced(id)) {
+                // 열린 파일이 있음: 연결을 유지하고 사용자에게 묻는다
+                if let Some(i) = self.mounts.lock().unwrap().get_mut(id) {
+                    i.want = true;
+                    i.status = Status::Connected;
+                    i.last_smb_check = Instant::now();
+                }
+                self.log(format!("[{name}] 열린 파일이 있어 해제하지 않았습니다."));
+                self.busy_smb.lock().unwrap().push(id.to_string());
+                return;
             }
         }
-        self.set_status(id, Status::Idle);
+        if let Some(i) = self.mounts.lock().unwrap().get_mut(id) {
+            i.drive = None;
+            i.force = false;
+            i.status = Status::Idle;
+        }
         self.log(format!("[{name}] 연결 해제"));
     }
 
-    /// 종료 시: 모든 연결을 (업로드를 기다리며) 해제하고 반환
-    pub fn disconnect_all(&self) {
+    /// 업로드가 모두 끝나거나 사용자가 기다리지 않겠다고 할 때까지 기다린다.
+    fn wait_uploads(&self, id: &str, child: &mut Child, port: u16, pass: &str) {
+        let mut unknown = 0u32;
+        while !self.is_forced(id) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return; // rclone 이 이미 종료됨
+            }
+            let left = match rc_queue_len(port, pass) {
+                Some(n) => {
+                    unknown = 0;
+                    n
+                }
+                // 응답이 없다고 '끝남'으로 보지 않는다. 잠시 다시 묻고, 계속 모르면 캐시의 표시로 판단한다.
+                None => {
+                    unknown += 1;
+                    if unknown < 3 { 1 } else { cache::info(id).dirty }
+                }
+            };
+            if left == 0 {
+                return;
+            }
+            self.set_status(id, Status::Closing(left));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    // ------------------------------------------------------------ 종료
+    /// 모든 연결을 해제하고, 끝나면 `quit_ready` 가 true 가 된다.
+    pub fn begin_quit(self: &Arc<Self>) {
+        self.quitting.store(true, Ordering::SeqCst);
         let ids: Vec<String> = self.mounts.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            self.disconnect_blocking(&id);
+            self.disconnect(&id);
+        }
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_quit(&self) {
+        self.quitting.store(false, Ordering::SeqCst);
+    }
+
+    pub fn force_quit(self: &Arc<Self>) {
+        let ids: Vec<String> = self.mounts.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.force_disconnect(&id);
+        }
+    }
+
+    fn all_closed(&self) -> bool {
+        self.mounts.lock().unwrap().values().all(|i| i.child.is_none() && i.drive.is_none() && i.status.is_free())
+    }
+
+    pub fn quit_ready(&self) -> bool {
+        self.is_quitting() && self.all_closed()
+    }
+
+    /// 창이 바로 닫힐 때의 마지막 정리. 화면이 없어 물어볼 수 없으므로 최대 2분만 기다린다.
+    pub fn disconnect_all(self: &Arc<Self>) {
+        self.begin_quit();
+        let t0 = Instant::now();
+        while !self.all_closed() && t0.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn disconnect_blocking(self: &Arc<Self>, id: &str) {
+        self.disconnect(id);
+        while !self.status_of(id).0.is_free() {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -492,7 +668,7 @@ impl Manager {
     }
 
     // ------------------------------------------------------------ rclone
-    fn start_rclone(&self, p: &Profile, drive: char) -> Result<(Child, (u16, String)), String> {
+    fn start_rclone(&self, p: &Profile, drive: char, attempt: u64) -> Result<(Child, (u16, String)), String> {
         let rclone = rclone_exe();
         if !rclone.exists() {
             return Err("rclone 이 설치되어 있지 않습니다. 화면 위쪽 '준비 상태'에서 [설치] 버튼을 눌러 주세요.".into());
@@ -519,10 +695,10 @@ impl Manager {
                 if p.use_key {
                     e("KEY_FILE", p.key_file.clone());
                     if !kp.is_empty() {
-                        e("KEY_FILE_PASS", obscure(&rclone, &kp)?);
+                        e("KEY_FILE_PASS", obscured(&rclone, &creds::keypass_key(&p.id), &kp)?);
                     }
                 } else if !pw.is_empty() {
-                    e("PASS", obscure(&rclone, &pw)?);
+                    e("PASS", obscured(&rclone, &creds::pw_key(&p.id), &pw)?);
                 }
                 remote_path = p.path.trim().to_string();
             }
@@ -532,7 +708,7 @@ impl Manager {
                 e("PORT", p.port.to_string());
                 e("USER", p.user.clone());
                 if !pw.is_empty() {
-                    e("PASS", obscure(&rclone, &pw)?);
+                    e("PASS", obscured(&rclone, &creds::pw_key(&p.id), &pw)?);
                 }
                 if p.ftps {
                     e("EXPLICIT_TLS", "true".into());
@@ -541,13 +717,13 @@ impl Manager {
             }
             Protocol::WebDav => {
                 let scheme = if p.https { "https" } else { "http" };
-                let path = p.path.trim().trim_start_matches('/');
+                let path = url_path(p.path.trim().trim_start_matches('/'));
                 e("TYPE", "webdav".into());
                 e("URL", format!("{scheme}://{host}:{}/{path}", p.port));
                 e("VENDOR", "other".into());
                 e("USER", p.user.clone());
                 if !pw.is_empty() {
-                    e("PASS", obscure(&rclone, &pw)?);
+                    e("PASS", obscured(&rclone, &creds::pw_key(&p.id), &pw)?);
                 }
                 remote_path = String::new();
             }
@@ -607,12 +783,18 @@ impl Manager {
                 self.log(format!("[{}] rclone 로그:\n{}", p.name, tail));
                 return Err(friendly_error(&tail));
             }
+            if !self.is_current(&p.id, attempt) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("연결이 취소되었습니다.".into());
+            }
             let mask = unsafe { GetLogicalDrives() };
             if mask & (1 << (drive as u8 - b'A')) != 0 {
                 return Ok((child, (rc_port, rc_pass)));
             }
             if start.elapsed() > Duration::from_secs(30) {
                 let _ = child.kill();
+                let _ = child.wait();
                 let tail = tail_of(&log_path, 12);
                 self.log(format!("[{}] rclone 로그:\n{}", p.name, tail));
                 return Err(format!("30초 안에 마운트되지 않았습니다. {}", friendly_error(&tail)));
@@ -631,8 +813,8 @@ impl Manager {
     }
 
     fn monitor_tick(self: &Arc<Self>) {
-        let mut to_retry: Vec<Profile> = vec![];
-        let mut smb_checks: Vec<(String, char)> = vec![];
+        let mut to_retry: Vec<(Profile, u64, Option<char>)> = vec![];
+        let mut smb_checks: Vec<(String, u64, char)> = vec![];
         {
             let mut m = self.mounts.lock().unwrap();
             for (id, i) in m.iter_mut() {
@@ -649,11 +831,12 @@ impl Manager {
                         } else if i.profile.protocol == Protocol::Smb && i.last_smb_check.elapsed() > Duration::from_secs(30) {
                             i.last_smb_check = Instant::now();
                             if let Some(d) = i.drive {
-                                smb_checks.push((id.clone(), d));
+                                smb_checks.push((id.clone(), i.attempt, d));
                             }
                         }
                         if dead {
                             i.child = None;
+                            i.rc = None;
                             i.retries = 1;
                             i.status = Status::Retrying(1);
                             i.next_retry = Some(Instant::now() + RETRY_INTERVAL);
@@ -662,42 +845,54 @@ impl Manager {
                     Status::Retrying(_) => {
                         if i.next_retry.map(|t| t <= Instant::now()).unwrap_or(false) {
                             i.next_retry = None;
-                            to_retry.push(i.profile.clone());
+                            to_retry.push((i.profile.clone(), i.attempt, i.drive));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        for (id, d) in smb_checks {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(std::path::Path::new(&format!("{d}:\\")).exists());
-            });
-            let ok = rx.recv_timeout(Duration::from_secs(15)).unwrap_or(false);
-            if !ok {
-                let mut m = self.mounts.lock().unwrap();
-                if let Some(i) = m.get_mut(&id) {
+        for (id, attempt, d) in smb_checks {
+            let ok = drive_responds(d);
+            self.update(&id, attempt, |i| {
+                if i.status != Status::Connected {
+                    return;
+                }
+                i.smb_fails = if ok { 0 } else { i.smb_fails + 1 };
+                // NAS 디스크가 깨어나는 동안일 수 있어 두 번 연속 실패해야 끊긴 것으로 본다
+                if i.smb_fails >= 2 {
                     self.log(format!("[{}] 연결이 끊어진 것을 감지했습니다.", i.profile.name));
                     i.retries = 1;
                     i.status = Status::Retrying(1);
                     i.next_retry = Some(Instant::now() + RETRY_INTERVAL);
                 }
-            }
+            });
         }
-        for p in to_retry {
-            if let Some(i) = self.mounts.lock().unwrap().get_mut(&p.id) {
-                let d = i.drive.take();
-                if p.protocol == Protocol::Smb {
-                    if let Some(d) = d {
-                        smb_disconnect(d);
-                    }
-                }
-            }
+        for (p, attempt, drive) in to_retry {
             let me = self.clone();
             std::thread::spawn(move || {
+                if let (Some(d), Protocol::Smb) = (drive, p.protocol) {
+                    if drive_responds(d) {
+                        // 그사이 되살아남: 열린 파일을 건드리지 않고 그대로 쓴다
+                        me.update(&p.id, attempt, |i| {
+                            i.status = Status::Connected;
+                            i.retries = 0;
+                            i.smb_fails = 0;
+                            i.last_smb_check = Instant::now();
+                        });
+                        me.log(format!("[{}] 연결이 다시 살아났습니다.", p.name));
+                        return;
+                    }
+                    if !me.is_current(&p.id, attempt) {
+                        return;
+                    }
+                    let _ = smb_disconnect(d, true);
+                }
+                if !me.update(&p.id, attempt, |i| i.drive = None) {
+                    return;
+                }
                 me.log(format!("[{}] 재연결 시도", p.name));
-                me.connect_worker(p, true, false);
+                me.connect_worker(p, attempt, true, false);
             });
         }
     }
@@ -708,6 +903,15 @@ pub fn rclone_exe() -> PathBuf {
     config::tools_dir().join("rclone.exe")
 }
 
+/// 드라이브가 15초 안에 응답하는지
+fn drive_responds(d: char) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::path::Path::new(&format!("{d}:\\")).exists());
+    });
+    rx.recv_timeout(Duration::from_secs(15)).unwrap_or(false)
+}
+
 /// NAS 의 접속 포트(SMB 는 445)에 잠깐 TCP 접속이 되는지 확인
 fn host_reachable(p: &Profile) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
@@ -716,6 +920,25 @@ fn host_reachable(p: &Profile) -> bool {
         Ok(addrs) => addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok()),
         Err(_) => false,
     }
+}
+
+/// rclone 형식으로 바꾼 비밀번호. 비밀번호가 같으면 항상 같은 값을 돌려준다.
+/// `rclone obscure` 는 부를 때마다 결과가 다르고, rclone 은 그 값까지 넣어 캐시 폴더 이름을 정한다.
+/// 매번 새로 바꾸면 끊긴 업로드를 이어서 올리지 못하므로, 자격 증명 관리자에 보관해 다시 쓴다.
+fn obscured(rclone: &PathBuf, key: &str, pass: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let tag: String = Sha256::digest(pass.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let key = creds::obscured_key(key);
+    if let Some(v) = creds::get(&key) {
+        if let Some((t, o)) = v.split_once(':') {
+            if t == tag && !o.is_empty() {
+                return Ok(o.to_string());
+            }
+        }
+    }
+    let o = obscure(rclone, pass)?;
+    creds::set(&key, &format!("{tag}:{o}"))?;
+    Ok(o)
 }
 
 fn obscure(rclone: &PathBuf, pass: &str) -> Result<String, String> {
@@ -840,6 +1063,33 @@ fn rc_queue_len(port: u16, pass: &str) -> Option<usize> {
     Some(v.get("queue")?.as_array()?.len())
 }
 
+/// 주소에서 다른 뜻으로 읽히는 `#`, `?`, `%` 를 바꾼다. 이미 `%20` 처럼 적은 부분은 그대로 둔다.
+fn url_path(path: &str) -> String {
+    let b = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    for (i, c) in path.char_indices() {
+        match c {
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '%' if !(b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()) => out.push_str("%25"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// rclone 이 지금 쓰는 캐시 폴더 이름 (예: "NC{yVMcM}")
+fn rc_cache_folder(port: u16, pass: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&rc_post(port, pass, "vfs/stats")?).ok()?;
+    cache_folder_of(v.get("diskCache")?.get("path")?.as_str()?)
+}
+
+/// `...\<프로필 id>\vfs\NC{..}\하위\경로` 에서 `NC{..}` 부분
+fn cache_folder_of(path: &str) -> Option<String> {
+    let mut parts = path.split(['\\', '/']).skip_while(|s| *s != "vfs").skip(1);
+    parts.next().filter(|s| s.starts_with("NC")).map(|s| s.to_string())
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -884,11 +1134,13 @@ fn smb_connect(p: &Profile, drive: char) -> Result<(), String> {
     })
 }
 
-fn smb_disconnect(drive: char) {
+/// 해제했으면(이미 끊겨 있었어도) true. `force` 가 아닐 때 열린 파일이 있으면 끊지 않고 false.
+fn smb_disconnect(drive: char, force: bool) -> bool {
+    const ERROR_OPEN_FILES: u32 = 2401;
+    const ERROR_DEVICE_IN_USE: u32 = 2404;
     let l = wide(&format!("{drive}:"));
-    unsafe {
-        let _ = WNetCancelConnection2W(PCWSTR(l.as_ptr()), NET_CONNECT_FLAGS(0), true);
-    }
+    let r = unsafe { WNetCancelConnection2W(PCWSTR(l.as_ptr()), NET_CONNECT_FLAGS(0), force) };
+    force || !matches!(r.0, ERROR_OPEN_FILES | ERROR_DEVICE_IN_USE)
 }
 
 #[cfg(test)]
@@ -900,6 +1152,66 @@ mod tests {
         let v: std::collections::HashSet<String> = (0..100).map(|_| random_secret().unwrap()).collect();
         assert_eq!(v.len(), 100);
         assert!(v.iter().all(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
+
+    #[test]
+    fn stale_attempt_cannot_touch_newer_state() {
+        let m = Manager::new();
+        let p = Profile::default();
+        let mut info = MountInfo::new(p.clone());
+        info.want = true;
+        info.attempt = m.new_attempt();
+        let old = info.attempt;
+        info.status = Status::Connecting;
+        m.mounts.lock().unwrap().insert(p.id.clone(), info);
+        m.disconnect(&p.id);
+        assert_eq!(m.status_of(&p.id).0, Status::Idle);
+        // 바로 다시 연결한 것처럼 만든다: 이전 시도는 want 가 true 여도 상태를 바꿀 수 없다
+        let new = m.new_attempt();
+        {
+            let mut g = m.mounts.lock().unwrap();
+            let i = g.get_mut(&p.id).unwrap();
+            i.want = true;
+            i.attempt = new;
+            i.status = Status::Connecting;
+        }
+        assert!(!m.update(&p.id, old, |i| i.status = Status::Connected));
+        assert_eq!(m.status_of(&p.id).0, Status::Connecting);
+        assert!(m.update(&p.id, new, |i| i.status = Status::Connected));
+        // 삭제된 프로필도 마찬가지
+        m.mounts.lock().unwrap().remove(&p.id);
+        assert!(!m.update(&p.id, new, |_| {}));
+    }
+
+    #[test]
+    fn quit_waits_for_closing_mounts() {
+        let m = Manager::new();
+        let p = Profile::default();
+        let mut info = MountInfo::new(p.clone());
+        info.status = Status::Closing(1);
+        m.mounts.lock().unwrap().insert(p.id.clone(), info);
+        assert!(!m.quit_ready());
+        m.begin_quit();
+        assert!(!m.quit_ready(), "해제 중인 연결이 있으면 종료하지 않는다");
+        assert!(m.with_unmounted(&p.id, || ()).is_none(), "해제 중에는 캐시를 건드리지 않는다");
+        m.force_quit();
+        assert!(m.is_forced(&p.id));
+        m.set_status(&p.id, Status::Idle);
+        assert!(m.quit_ready());
+        assert!(m.with_unmounted(&p.id, || ()).is_some());
+    }
+
+    #[test]
+    fn url_path_escapes_only_ambiguous_characters() {
+        assert_eq!(url_path("공유/C# 자료?/100%"), "공유/C%23 자료%3F/100%25");
+        assert_eq!(url_path("my%20folder/a%2"), "my%20folder/a%252");
+    }
+
+    #[test]
+    fn finds_cache_folder_name() {
+        assert_eq!(cache_folder_of(r"\\?\C:\x\cache\abc\vfs\NC{yVMcM}").as_deref(), Some("NC{yVMcM}"));
+        assert_eq!(cache_folder_of(r"\\?\C:\x\cache\abc\vfs\NC{yVMcM}\하위\vfs").as_deref(), Some("NC{yVMcM}"));
+        assert_eq!(cache_folder_of(r"C:\x"), None);
     }
 
     #[test]
@@ -962,15 +1274,15 @@ mod tests {
         info.status = Status::WaitingNetwork(120);
         m.mounts.lock().unwrap().insert(p.id.clone(), info);
         let t0 = Instant::now();
-        assert!(m.wait_for_network(&p));
+        assert!(m.wait_for_network(&p, 0));
         assert!(t0.elapsed() < Duration::from_secs(3));
         assert_eq!(m.status_of(&p.id).0, Status::Connecting);
         // 사용자가 해제(want=false)했으면 즉시 false
         m.mounts.lock().unwrap().get_mut(&p.id).unwrap().want = false;
-        assert!(!m.wait_for_network(&p));
+        assert!(!m.wait_for_network(&p, 0));
         // 해제된 프로필의 상태를 대기 루프가 덮어쓰지 않는다
         m.mounts.lock().unwrap().get_mut(&p.id).unwrap().status = Status::Idle;
-        assert!(!m.wait_for_network(&p));
+        assert!(!m.wait_for_network(&p, 0));
         assert_eq!(m.status_of(&p.id).0, Status::Idle);
     }
 
@@ -989,7 +1301,7 @@ mod tests {
         info.want = true;
         info.status = Status::WaitingNetwork(1);
         m.mounts.lock().unwrap().insert(p.id.clone(), info);
-        assert!(!m.wait_for_network_secs(&p, 1));
+        assert!(!m.wait_for_network_secs(&p, 0, 1));
         assert_eq!(m.status_of(&p.id).0, Status::Unreachable);
         let g = m.mounts.lock().unwrap();
         assert!(!g[&p.id].want && g[&p.id].next_retry.is_none(), "재시도 예약 없음");

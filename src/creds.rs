@@ -14,6 +14,11 @@ pub fn keypass_key(profile_id: &str) -> String {
     format!("{profile_id}:keypass")
 }
 
+/// rclone 형식으로 바꿔 둔 값의 이름 (비밀번호가 같으면 같은 값을 다시 쓰기 위한 보관용)
+pub fn obscured_key(key: &str) -> String {
+    format!("{key}:rclone")
+}
+
 pub fn set(key: &str, secret: &str) -> Result<(), String> {
     entry(key)
         .ok_or("자격 증명 저장소를 열 수 없습니다")?
@@ -30,7 +35,9 @@ pub fn exists(key: &str) -> bool {
 }
 
 pub fn delete(key: &str) {
-    if let Some(e) = entry(key) {
-        let _ = e.delete_credential();
+    for k in [key.to_string(), obscured_key(key)] {
+        if let Some(e) = entry(&k) {
+            let _ = e.delete_credential();
+        }
     }
 }

@@ -23,6 +23,10 @@ cargo build --release
 
 배포용은 `build-release.ps1`로 빌드합니다. exe에 이 PC의 사용자 폴더 경로가 남지 않게 하고, 남아 있으면 실패로 끝납니다.
 
+## 연결 해제와 종료
+WebDAV/FTP/SFTP는 저장한 파일을 PC에 먼저 두고 NAS로 올립니다. 해제하거나 종료하면 남은 업로드가 끝날 때까지 기다립니다.
+[기다리지 않고 해제]를 누르거나 PC가 꺼져 업로드가 끊기면, 같은 설정으로 다시 연결할 때 이어서 올립니다. 그 전에는 캐시를 비우지 마세요.
+
 ## 데이터 위치
 exe 옆에 `profiles.json`, `known_hosts`, `tools\`, `logs\` 가 생깁니다(쓰기 불가 시 `%APPDATA%\NASConnect`). 캐시는 `%LOCALAPPDATA%\NASConnect\cache`.
 `profiles.json`을 읽지 못하면 알려 주고, 처음 저장할 때 원본을 `profiles.json.bak`으로 보관합니다.

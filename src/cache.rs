@@ -59,6 +59,66 @@ pub fn info(id: &str) -> CacheInfo {
     root_of(id).map(|r| info_at(&r)).unwrap_or_default()
 }
 
+/// 모든 데이터 파일에 메타 정보가 있고 '올라감'으로 표시돼 있을 때만 true. 하나라도 확실하지 않으면 false.
+fn all_uploaded(data: &Path, meta: &Path) -> bool {
+    let uploaded = |m: &Path| {
+        std::fs::read_to_string(m)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("Dirty").and_then(|d| d.as_bool()))
+            == Some(false)
+    };
+    fn walk(p: &Path, f: &mut dyn FnMut(&Path) -> bool) -> bool {
+        match std::fs::read_dir(p) {
+            Ok(rd) => rd.into_iter().all(|e| match e {
+                Ok(e) => match e.file_type() {
+                    Ok(t) if t.is_dir() => walk(&e.path(), f),
+                    Ok(_) => f(&e.path()),
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            }),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    walk(meta, &mut |m| uploaded(m)) && walk(data, &mut |d| d.strip_prefix(data).is_ok_and(|r| uploaded(&meta.join(r))))
+}
+
+/// `current` 가 아닌 예전 캐시 폴더 중 모두 올라간 것만 지운다. 남긴 폴더 수를 돌려준다.
+pub fn remove_uploaded_except(id: &str, current: &str) -> usize {
+    root_of(id).map(|r| remove_uploaded_except_at(&r, current)).unwrap_or(0)
+}
+
+fn remove_uploaded_except_at(root: &Path, current: &str) -> usize {
+    let (vfs, vfs_meta) = (root.join("vfs"), root.join("vfsMeta"));
+    let mut names = std::collections::BTreeSet::new();
+    for d in [&vfs, &vfs_meta] {
+        if let Ok(rd) = std::fs::read_dir(d) {
+            names.extend(rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name()));
+        }
+    }
+    let mut left = 0;
+    for n in names {
+        if n.to_str() == Some(current) {
+            continue;
+        }
+        let (d, m) = (vfs.join(&n), vfs_meta.join(&n));
+        if all_uploaded(&d, &m) {
+            // 데이터를 먼저 지운다: 중간에 멈춰도 메타만 남아 다음에 다시 정리된다
+            if !d.exists() || std::fs::remove_dir_all(&d).is_ok() {
+                let _ = std::fs::remove_dir_all(&m);
+            }
+        } else {
+            left += 1;
+        }
+    }
+    left
+}
+
+pub fn folder(id: &str) -> Option<PathBuf> {
+    root_of(id).filter(|p| p.exists())
+}
+
 /// 캐시 폴더가 있는 모든 프로필 id (삭제된 프로필의 고아 캐시 포함)
 pub fn all_ids() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(config::cache_dir())
@@ -92,6 +152,31 @@ pub fn fmt_size(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_folders_are_removed_only_when_everything_is_uploaded() {
+        let base = std::env::temp_dir().join(format!("nc_cache_old_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let put = |folder: &str, meta: Option<&str>| {
+            let (d, m) = (base.join("vfs").join(folder).join("sub"), base.join("vfsMeta").join(folder).join("sub"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::create_dir_all(&m).unwrap();
+            std::fs::write(d.join("a.bin"), b"data").unwrap();
+            if let Some(s) = meta {
+                std::fs::write(m.join("a.bin"), s).unwrap();
+            }
+        };
+        put("NC{now}", Some(r#"{"Dirty": false}"#));
+        put("NC{clean}", Some(r#"{"Dirty": false}"#));
+        put("NC{dirty}", Some(r#"{"Dirty": true}"#));
+        put("NC{broken}", Some("{"));
+        put("NC{nometa}", None);
+        assert_eq!(remove_uploaded_except_at(&base, "NC{now}"), 3);
+        let left = |n: &str| base.join("vfs").join(n).join("sub/a.bin").exists();
+        assert!(left("NC{now}") && left("NC{dirty}") && left("NC{broken}") && left("NC{nometa}"));
+        assert!(!base.join("vfs/NC{clean}").exists() && !base.join("vfsMeta/NC{clean}").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn detects_dirty_meta_and_sizes_and_clears() {

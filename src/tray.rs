@@ -13,6 +13,8 @@ use windows::core::w;
 
 pub static TRAY_OK: AtomicBool = AtomicBool::new(false);
 pub const WINDOW_TITLE: &str = "NASConnect";
+/// winit 창 클래스. 제목만으로 찾으면 이름이 같은 탐색기 폴더 창이 잡힐 수 있다.
+const WINDOW_CLASS: windows::core::PCWSTR = w!("Window Class");
 
 pub fn make_icon_rgba(state: u8, size: u32) -> Vec<u8> {
     crate::iconart::render(state, size)
@@ -24,7 +26,7 @@ fn icon(state: u8) -> Icon {
 
 pub fn show_main_window() {
     unsafe {
-        if let Ok(h) = FindWindowW(None, w!("NASConnect")) {
+        if let Ok(h) = FindWindowW(WINDOW_CLASS, w!("NASConnect")) {
             let _ = ShowWindow(h, SW_RESTORE);
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
@@ -34,7 +36,7 @@ pub fn show_main_window() {
 
 pub fn hide_main_window() {
     unsafe {
-        if let Ok(h) = FindWindowW(None, w!("NASConnect")) {
+        if let Ok(h) = FindWindowW(WINDOW_CLASS, w!("NASConnect")) {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
@@ -53,7 +55,7 @@ fn schedule_trim() {
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(3));
         unsafe {
-            if let Ok(h) = FindWindowW(None, w!("NASConnect")) {
+            if let Ok(h) = FindWindowW(WINDOW_CLASS, w!("NASConnect")) {
                 if !IsWindowVisible(h).as_bool() {
                     let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
                 }
@@ -65,7 +67,7 @@ fn schedule_trim() {
 
 fn toggle_main_window() {
     unsafe {
-        if let Ok(h) = FindWindowW(None, w!("NASConnect")) {
+        if let Ok(h) = FindWindowW(WINDOW_CLASS, w!("NASConnect")) {
             if IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_HIDE);
                 schedule_trim();
@@ -107,6 +109,7 @@ pub fn spawn(mgr: Arc<Manager>) {
         };
         TRAY_OK.store(true, Ordering::SeqCst);
         let mut last = 255u8;
+        let mut quit_at: Option<std::time::Instant> = None;
         loop {
             unsafe {
                 let mut msg = MSG::default();
@@ -128,8 +131,18 @@ pub fn spawn(mgr: Arc<Manager>) {
                     show_main_window();
                 } else if ev.id == quit_id {
                     mgr.log("종료: 모든 연결을 해제합니다.");
-                    mgr.disconnect_all();
-                    std::process::exit(0);
+                    mgr.begin_quit();
+                    quit_at = Some(std::time::Instant::now());
+                }
+            }
+            // 해제(업로드)가 모두 끝나야 종료한다. 바로 끝나지 않으면 창을 열어 진행 상황을 보여 준다.
+            if mgr.quit_ready() {
+                std::process::exit(0);
+            }
+            if quit_at.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                quit_at = None;
+                if mgr.is_quitting() {
+                    show_main_window();
                 }
             }
             let st = mgr.overall();

@@ -28,16 +28,34 @@ pub struct Draft {
     p: Profile,
     pw: String,
     keypass: String,
+    /// [적용]하면 저장된 비밀번호/키 암호를 지운다
+    clear_pw: bool,
+    clear_keypass: bool,
     is_new: bool,
+}
+
+/// 캐시 검사와 삭제는 오래 걸릴 수 있어 별도 스레드에서 한다
+#[derive(Default)]
+struct CacheJob {
+    running: usize,
+    rows: Option<Vec<(String, CacheInfo)>>,
+    errors: Vec<String>,
+}
+
+enum CacheAction {
+    /// 미업로드 파일이 없을 때만 비운다
+    ClearIfUploaded(String),
+    /// 사용자가 확인했으므로 미업로드 파일이 있어도 비운다
+    Clear(String),
 }
 
 impl Draft {
     fn new(p: Profile, is_new: bool) -> Self {
-        Draft { orig: p.clone(), p, pw: String::new(), keypass: String::new(), is_new }
+        Draft { orig: p.clone(), p, pw: String::new(), keypass: String::new(), clear_pw: false, clear_keypass: false, is_new }
     }
     /// 저장할 변경이 있는가 (새 프로필은 항상 저장 대상)
     fn changed(&self) -> bool {
-        self.is_new || self.p != self.orig || !self.pw.is_empty() || !self.keypass.is_empty()
+        self.is_new || self.p != self.orig || !self.pw.is_empty() || !self.keypass.is_empty() || self.clear_pw || self.clear_keypass
     }
 }
 
@@ -57,7 +75,9 @@ pub struct App {
     notice: String,
     cred_cache: Option<(String, bool, bool)>,
     start_hidden: Option<Instant>,
-    delete_info: CacheInfo,
+    /// 삭제 확인 창에 보일 캐시 정보 (None = 확인 중)
+    delete_info: Arc<Mutex<Option<CacheInfo>>>,
+    cache_job: Arc<Mutex<CacheJob>>,
     show_cache: bool,
     /// 설정 팝업(선택된 프로필 편집)
     show_settings: bool,
@@ -67,7 +87,7 @@ pub struct App {
     confirm_clear: Option<(String, CacheInfo)>,
     /// 설정 파일을 읽지 못함: 처음 저장할 때 원본을 보관해야 함
     load_failed: bool,
-    /// 설정 파일 문제를 알리는 창의 내용
+    /// 알림 창의 내용 (설정 파일 문제, 올라가지 않은 파일)
     config_alert: Option<String>,
     ctx: egui::Context,
 }
@@ -86,6 +106,8 @@ struct ListActions {
     add: bool,
     connect: Option<usize>,
     disconnect: Option<String>,
+    /// 업로드를 기다리지 않고 해제
+    force: Option<String>,
     settings: Option<usize>,
     /// [모두 연결]/[그룹 연결]: 서버가 응답하는 것만 연결할 프로필 위치
     connect_checked: Vec<usize>,
@@ -130,6 +152,10 @@ impl App {
             Err(e) => (Config::default(), Some(e)),
         };
         mgr.sync_profiles(&cfg.profiles);
+        // 데이터 폴더를 따로 지정한 시험용 실행은 자동 시작 등록을 건드리지 않는다
+        if cfg.start_with_windows && std::env::var_os("NASCONNECT_DATA_DIR").is_none() {
+            repair_autostart();
+        }
         let mut a = App {
             sel: if cfg.profiles.is_empty() { None } else { Some(0) },
             cfg,
@@ -146,7 +172,8 @@ impl App {
             notice: String::new(),
             cred_cache: None,
             start_hidden: std::env::args().any(|a| a == "--tray").then(Instant::now),
-            delete_info: CacheInfo::default(),
+            delete_info: Arc::default(),
+            cache_job: Arc::default(),
             show_cache: false,
             show_settings: false,
             drag: None,
@@ -198,7 +225,7 @@ impl App {
 
     fn ui_config_alert(&mut self, ctx: &egui::Context) {
         let Some(msg) = self.config_alert.clone() else { return };
-        egui::Window::new("설정 파일 알림")
+        egui::Window::new("알림")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -218,6 +245,12 @@ impl App {
         let mut d = d;
         d.p.group = d.p.group.trim().to_string();
         let id = d.p.id.clone();
+        if d.clear_pw {
+            creds::delete(&creds::pw_key(&id));
+        }
+        if d.clear_keypass {
+            creds::delete(&creds::keypass_key(&id));
+        }
         if !d.pw.is_empty() {
             if let Err(e) = creds::set(&creds::pw_key(&id), &d.pw) {
                 self.notice = e;
@@ -305,7 +338,7 @@ impl App {
             Status::Error(_) => "오류".into(),
             Status::AwaitingTrust(_) => "서버 지문 확인 필요".into(),
             Status::Closing(0) => "해제 중...".into(),
-            Status::Closing(n) => format!("해제 중... 대기 중인 업로드 {n}개를 NAS로 올리는 중"),
+            Status::Closing(n) => format!("해제 중... 남은 업로드 {n}개를 NAS로 올리는 중 (끝나면 자동으로 해제됩니다)"),
         }
     }
 
@@ -493,11 +526,11 @@ impl App {
                         });
                         ui.end_row();
                         ui.label("키 암호");
-                        ui.add(egui::TextEdit::singleline(&mut d.keypass).password(true).hint_text(if has_kp { "저장됨 (바꾸려면 입력)" } else { "암호가 없으면 비워 두세요" }).desired_width(280.0));
+                        Self::secret_field(ui, &mut d.keypass, &mut d.clear_keypass, has_kp, "암호가 없으면 비워 두세요");
                         ui.end_row();
                     } else {
                         ui.label("비밀번호");
-                        ui.add(egui::TextEdit::singleline(&mut d.pw).password(true).hint_text(if has_pw { "저장됨 (바꾸려면 입력)" } else { "Windows 자격 증명 관리자에 저장됩니다" }).desired_width(280.0));
+                        Self::secret_field(ui, &mut d.pw, &mut d.clear_pw, has_pw, "Windows 자격 증명 관리자에 저장됩니다");
                         ui.end_row();
                     }
 
@@ -619,6 +652,30 @@ impl App {
         self.draft = Some(d);
     }
 
+    /// 비밀번호 입력 칸. 저장된 값이 있으면 [지우기]도 보여 준다(적용해야 실제로 지워진다).
+    fn secret_field(ui: &mut egui::Ui, text: &mut String, clear: &mut bool, saved: bool, empty_hint: &str) {
+        ui.horizontal(|ui| {
+            let hint = match (saved, *clear) {
+                (true, true) => "[적용]하면 저장된 값을 지웁니다",
+                (true, false) => "저장됨 (바꾸려면 입력)",
+                _ => empty_hint,
+            };
+            if ui.add(egui::TextEdit::singleline(text).password(true).hint_text(hint).desired_width(280.0)).changed() {
+                *clear = false;
+            }
+            if saved {
+                if *clear {
+                    if ui.button("지우기 취소").clicked() {
+                        *clear = false;
+                    }
+                } else if ui.button("지우기").clicked() {
+                    text.clear();
+                    *clear = true;
+                }
+            }
+        });
+    }
+
     /// 다른 프로필이 지정한 드라이브 문자(대문자) -> 프로필 이름
     fn taken_drives(&self, my_id: &str) -> Vec<(String, String)> {
         self.cfg
@@ -674,7 +731,14 @@ impl App {
             }
         } else if do_delete {
             self.sel = self.cfg.profiles.iter().position(|q| q.id == id);
-            self.delete_info = cache::info(&id);
+            // 새 칸에 받아서, 앞서 열었던 확인 창의 늦은 결과가 섞이지 않게 한다
+            self.delete_info = Arc::default();
+            let (slot, ctx) = (self.delete_info.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let info = cache::info(&id);
+                *slot.lock().unwrap() = Some(info);
+                ctx.request_repaint();
+            });
             self.confirm_delete = true;
         }
     }
@@ -798,7 +862,9 @@ impl App {
                                         }
                                         match &st {
                                             Status::Closing(_) => {
-                                                ui.add_enabled(false, egui::Button::new("해제 중..."));
+                                                if ui.button("기다리지 않고 해제").on_hover_text("올라가지 않은 파일은 이 PC에 남고, 같은 설정으로 다시 연결하면 이어서 올립니다").clicked() {
+                                                    a.force = Some(p.id.clone());
+                                                }
                                                 ui.spinner();
                                             }
                                             Status::Connected | Status::Retrying(_) | Status::Connecting | Status::WaitingNetwork(_) | Status::AwaitingTrust(_) => {
@@ -915,6 +981,9 @@ impl App {
         if let Some(id) = &a.disconnect {
             self.mgr.disconnect(id);
         }
+        if let Some(id) = &a.force {
+            self.mgr.force_disconnect(id);
+        }
         for i in &a.connect_checked {
             if let Some(p) = self.cfg.profiles.get(*i).cloned() {
                 self.mgr.connect_checked(p);
@@ -931,16 +1000,63 @@ impl App {
         !s.is_free()
     }
 
+    /// 캐시를 (필요하면 비우고) 다시 검사한다. 결과는 poll_cache_job 이 받는다.
     fn refresh_cache_rows(&mut self) {
-        self.cache_rows = cache::all_ids().into_iter().map(|id| { let i = cache::info(&id); (id, i) }).collect();
+        self.start_cache_job(vec![]);
+    }
+
+    fn start_cache_job(&mut self, actions: Vec<CacheAction>) {
+        self.cache_job.lock().unwrap().running += 1;
+        let (job, mgr, ctx) = (self.cache_job.clone(), self.mgr.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut errors = vec![];
+            for a in actions {
+                let (id, force) = match a {
+                    CacheAction::ClearIfUploaded(id) => (id, false),
+                    CacheAction::Clear(id) => (id, true),
+                };
+                // 목록을 본 뒤에 상태가 바뀌었을 수 있으므로 지우기 직전에 다시 확인한다
+                let r = mgr.with_unmounted(&id, || {
+                    if !force && cache::info(&id).dirty > 0 {
+                        return Err("NAS로 올라가지 않은 파일이 있어 캐시를 비우지 않았습니다.".to_string());
+                    }
+                    cache::clear(&id)
+                });
+                match r {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => errors.push(e),
+                    None => errors.push("연결 중인 프로필의 캐시는 비울 수 없습니다.".into()),
+                }
+            }
+            let rows = cache::all_ids().into_iter().map(|id| { let i = cache::info(&id); (id, i) }).collect();
+            let mut j = job.lock().unwrap();
+            j.running -= 1;
+            j.rows = Some(rows);
+            j.errors.extend(errors);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 끝난 캐시 작업의 결과를 화면에 반영한다. 아직 도는 작업이 있으면 true.
+    fn poll_cache_job(&mut self) -> bool {
+        let mut j = self.cache_job.lock().unwrap();
+        if let Some(rows) = j.rows.take() {
+            self.cache_rows = rows;
+        }
+        if let Some(e) = j.errors.pop() {
+            j.errors.clear();
+            self.notice = e;
+        }
+        j.running > 0
     }
 
     fn ui_cache_window(&mut self, ctx: &egui::Context) {
+        let working = self.poll_cache_job();
         if !self.show_cache {
             return;
         }
         let mut open = true;
-        let mut clear_now: Vec<String> = vec![];
+        let mut actions: Vec<CacheAction> = vec![];
         let mut ask: Option<(String, CacheInfo)> = None;
         let mut refresh = false;
         let rows = self.cache_rows.clone();
@@ -951,7 +1067,12 @@ impl App {
             ui.label("WebDAV/FTP/SFTP 마운트가 PC에 임시로 보관하는 파일입니다. 지워도 NAS의 원본은 그대로입니다.");
             ui.label(RichText::new("연결이 해제된 프로필만 정리할 수 있습니다.").weak());
             ui.add_space(4.0);
-            if rows.is_empty() {
+            if working {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("캐시를 확인하는 중...");
+                });
+            } else if rows.is_empty() {
                 ui.label("정리할 캐시가 없습니다.");
             }
             egui::Grid::new("cache_grid").num_columns(4).spacing([14.0, 8.0]).show(ui, |ui| {
@@ -969,11 +1090,16 @@ impl App {
                     }
                     let locked = locked_of(id);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!locked, egui::Button::new("비우기")).clicked() {
+                        if ui.add_enabled(!locked && !working, egui::Button::new("비우기")).clicked() {
                             if info.dirty > 0 {
                                 ask = Some((id.clone(), info.clone()));
                             } else {
-                                clear_now.push(id.clone());
+                                actions.push(CacheAction::ClearIfUploaded(id.clone()));
+                            }
+                        }
+                        if ui.button("폴더 열기").clicked() {
+                            if let Some(f) = cache::folder(id) {
+                                let _ = std::process::Command::new(setup::explorer_exe()).arg(f).spawn();
                             }
                         }
                         if locked {
@@ -989,36 +1115,27 @@ impl App {
                 if ui.button("새로고침").clicked() {
                     refresh = true;
                 }
-                if ui.add_enabled(!rows.is_empty(), egui::Button::new("안전하게 전체 비우기")).on_hover_text("연결이 해제됐고 미업로드 파일이 없는 캐시만 지웁니다").clicked() {
+                if ui.add_enabled(!rows.is_empty() && !working, egui::Button::new("안전하게 전체 비우기")).on_hover_text("연결이 해제됐고 미업로드 파일이 없는 캐시만 지웁니다").clicked() {
                     for (id, info) in &rows {
                         if info.dirty == 0 && !locked_of(id) {
-                            clear_now.push(id.clone());
+                            actions.push(CacheAction::ClearIfUploaded(id.clone()));
                         }
                     }
                 }
             });
         });
         self.show_cache = open;
-        for id in clear_now {
-            if let Err(e) = cache::clear(&id) {
-                self.notice = e;
-            }
-            refresh = true;
-        }
         if ask.is_some() {
             self.confirm_clear = ask;
         }
         if let Some((id, info)) = self.confirm_clear.clone() {
             egui::Window::new("미업로드 파일이 있습니다").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.colored_label(RED, format!("NAS로 올라가지 않은 파일 {}개가 이 캐시에 있습니다. 지우면 영구히 사라집니다.", info.dirty));
-                ui.label("먼저 같은 프로필로 연결해 업로드가 끝나게 한 뒤 비우는 것을 권합니다.");
+                ui.label("먼저 같은 프로필로 연결해 업로드가 끝나게 하거나, [폴더 열기]에서 필요한 파일을 복사한 뒤 비우세요.");
                 ui.horizontal(|ui| {
                     if ui.button("그래도 비우기").clicked() {
-                        if let Err(e) = cache::clear(&id) {
-                            self.notice = e;
-                        }
+                        actions.push(CacheAction::Clear(id.clone()));
                         self.confirm_clear = None;
-                        refresh = true;
                     }
                     if ui.button("취소").clicked() {
                         self.confirm_clear = None;
@@ -1026,9 +1143,46 @@ impl App {
                 });
             });
         }
-        if refresh {
-            self.refresh_cache_rows();
+        if refresh || !actions.is_empty() {
+            self.start_cache_job(actions);
         }
+    }
+
+    /// 열린 파일 때문에 SMB 를 해제하지 못했을 때
+    fn ui_busy_smb(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.mgr.busy_smb() else { return };
+        let name = self.cfg.profiles.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        egui::Window::new("열린 파일이 있습니다").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.label(format!("'{name}' 드라이브의 파일이나 폴더를 다른 프로그램이 쓰고 있어 해제하지 않았습니다."));
+            ui.label("파일을 저장하고 닫은 뒤 다시 시도하세요. 강제로 해제하면 저장하지 않은 내용이 사라질 수 있습니다.");
+            ui.horizontal(|ui| {
+                if ui.button("다시 시도").clicked() {
+                    self.mgr.disconnect(&id);
+                }
+                if ui.button("강제로 해제").clicked() {
+                    self.mgr.force_disconnect(&id);
+                }
+                if ui.button("취소").clicked() {
+                    self.mgr.dismiss_busy_smb(&id);
+                    self.mgr.cancel_quit();
+                }
+            });
+        });
+    }
+
+    /// 종료를 눌렀지만 아직 해제가 끝나지 않았을 때 위쪽에 보이는 안내
+    fn ui_quitting(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.colored_label(YELLOW, "종료하는 중입니다. 남은 업로드가 끝나면 자동으로 종료합니다.");
+            if ui.button("기다리지 않고 종료").on_hover_text("올라가지 않은 파일은 이 PC에 남고, 다음에 연결하면 이어서 올립니다").clicked() {
+                self.mgr.force_quit();
+            }
+            if ui.button("종료 취소").clicked() {
+                self.mgr.cancel_quit();
+            }
+        });
     }
 
     // -------------------------------------------------------------- 서버 지문 확인
@@ -1081,14 +1235,27 @@ impl eframe::App for App {
             }
         }
 
-        // 닫기 버튼: 트레이가 살아 있으면 창만 숨김
-        if ctx.input(|i| i.viewport().close_requested()) && tray::TRAY_OK.load(std::sync::atomic::Ordering::SeqCst) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            tray::hide_main_window();
+        // 닫기 버튼: 트레이가 살아 있으면 창만 숨기고, 없으면 해제가 끝난 뒤 종료한다
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if tray::TRAY_OK.load(std::sync::atomic::Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                tray::hide_main_window();
+            } else {
+                self.mgr.begin_quit();
+                if !self.mgr.quit_ready() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
+        }
+        if self.mgr.quit_ready() {
+            std::process::exit(0);
         }
 
         egui::Panel::top("ready").show(ui, |ui| {
             ui.add_space(4.0);
+            if self.mgr.is_quitting() {
+                self.ui_quitting(ui);
+            }
             self.ui_ready(ui);
             ui.add_space(4.0);
         });
@@ -1126,7 +1293,14 @@ impl eframe::App for App {
             ui.add_space(3.0);
         });
 
+        if self.config_alert.is_none() {
+            let alerts = self.mgr.take_alerts();
+            if !alerts.is_empty() {
+                self.config_alert = Some(alerts.join("\n\n"));
+            }
+        }
         self.ui_config_alert(&ctx);
+        self.ui_busy_smb(&ctx);
 
         let modal_open = self.show_settings || self.config_alert.is_some();
         let mut actions = ListActions::default();
@@ -1186,9 +1360,14 @@ impl eframe::App for App {
                 let name = self.cfg.profiles[i].name.clone();
                 let id = self.cfg.profiles[i].id.clone();
                 let locked = Self::is_locked(&self.mgr.status_of(&id).0);
-                let info = self.delete_info.clone();
+                let info = self.delete_info.lock().unwrap().clone();
+                let checking = info.is_none();
+                let info = info.unwrap_or_default();
                 egui::Window::new("프로필 삭제").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
                     ui.label(format!("'{name}' 프로필과 저장된 비밀번호를 삭제할까요?"));
+                    if checking {
+                        ui.label("캐시에 올라가지 않은 파일이 있는지 확인하는 중...");
+                    }
                     if info.bytes > 0 {
                         ui.label(format!("이 프로필의 캐시({})도 함께 삭제됩니다.", cache::fmt_size(info.bytes)));
                     }
@@ -1200,12 +1379,19 @@ impl eframe::App for App {
                     }
                     ui.horizontal(|ui| {
                         let label = if info.dirty > 0 { "그래도 삭제" } else { "삭제" };
-                        if ui.add_enabled(!locked, egui::Button::new(label)).clicked() {
+                        if ui.add_enabled(!locked && !checking, egui::Button::new(label)).clicked() {
                             creds::delete(&creds::pw_key(&id));
                             creds::delete(&creds::keypass_key(&id));
-                            if let Err(e) = cache::clear(&id) {
-                                self.notice = e;
-                            }
+                            let op = self.mgr.op_lock(&id);
+                            let job = self.cache_job.clone();
+                            let cache_id = id.clone();
+                            std::thread::spawn(move || {
+                                // 취소된 연결 시도가 아직 정리 중이면 기다린 뒤 지운다
+                                let _guard = op.as_ref().map(|o| o.lock().unwrap_or_else(|e| e.into_inner()));
+                                if let Err(e) = cache::clear(&cache_id) {
+                                    job.lock().unwrap().errors.push(e);
+                                }
+                            });
                             self.cfg.profiles.remove(i);
                             self.sel = if self.cfg.profiles.is_empty() { None } else { Some(i.saturating_sub(1)) };
                             self.discard_draft();
@@ -1247,6 +1433,21 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.mgr.disconnect_all();
+    }
+}
+
+/// 등록된 자동 시작 경로의 exe 가 없어졌으면(폴더를 옮긴 경우) 지금 exe 로 고친다.
+/// 아직 있는 다른 복사본의 등록은 건드리지 않는다.
+fn repair_autostart() {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let old: Option<String> = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .and_then(|k| k.get_value("NASConnect"))
+        .ok();
+    let missing = old.as_deref().and_then(|v| v.split('"').nth(1)).is_some_and(|p| !std::path::Path::new(p).exists());
+    if missing {
+        let _ = set_autostart(true);
     }
 }
 
@@ -1330,7 +1531,9 @@ mod tests {
         setup_fonts(&ctx);
         let mut app = App::new(ctx.clone(), Manager::new());
         app.show_cache = true;
+        let wait = |app: &mut App| while app.poll_cache_job() { std::thread::sleep(Duration::from_millis(10)) };
         app.refresh_cache_rows();
+        wait(&mut app);
         assert_eq!(app.cache_rows.len(), 2);
         let dirty = app.cache_rows.iter().find(|(id, _)| id == "pdirty").unwrap();
         assert_eq!(dirty.1.dirty, 1);
@@ -1342,8 +1545,10 @@ mod tests {
         }
         assert!(!App::is_locked(&Status::Idle) && !App::is_locked(&Status::Error("x".into())));
         assert!(App::is_locked(&Status::Connected) && App::is_locked(&Status::Retrying(1)) && App::is_locked(&Status::Closing(2)) && App::is_locked(&Status::Connecting));
-        cache::clear("pclean").unwrap();
-        app.refresh_cache_rows();
+        // 미업로드 파일이 있는 캐시는 '안전하게 비우기'로 지워지지 않는다
+        app.start_cache_job(vec![CacheAction::ClearIfUploaded("pclean".into()), CacheAction::ClearIfUploaded("pdirty".into())]);
+        wait(&mut app);
+        assert!(app.notice.contains("올라가지 않은"));
         assert_eq!(app.cache_rows.len(), 1);
         assert!(cache_root.join("pdirty").exists() && !cache_root.join("pclean").exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -1471,6 +1676,9 @@ mod tests {
         let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
         d.pw = "x".into();
         assert!(d.changed());
+        let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
+        d.clear_pw = true;
+        assert!(d.changed(), "저장된 비밀번호 지우기도 변경");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

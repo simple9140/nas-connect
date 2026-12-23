@@ -241,3 +241,95 @@ fn e2e_disk_size_setting() {
         creds::delete(&creds::pw_key(&p.id));
     }
 }
+
+/// 업로드가 끊겨도 파일을 잃지 않는지: 서버가 없을 때 해제는 끝까지 기다리고,
+/// 강제로 해제한 파일은 다시 연결하면 이어서 올라간다. 빠른 재연결 뒤 rclone 이 남지 않는 것도 확인한다.
+#[test]
+#[ignore]
+fn e2e_interrupted_upload_resumes() {
+    let base = PathBuf::from(std::env::var("NC_E2E_DIR").expect("NC_E2E_DIR"));
+    assert_eq!(config::data_dir(), base);
+    assert!(config::cache_dir().starts_with(&base), "LOCALAPPDATA 도 시험 폴더로 지정해야 함");
+    let src = PathBuf::from(std::env::var("NC_RCLONE_SRC").expect("NC_RCLONE_SRC = 기존 rclone.exe 경로"));
+    std::fs::copy(&src, rclone_exe()).expect("copy rclone");
+    let dir = base.join("served").join("resume");
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = || {
+        let s = Servers(vec![serve("webdav", &dir, 8189)]);
+        std::thread::sleep(Duration::from_secs(2));
+        s
+    };
+    let mounts_running = || -> usize {
+        let script = "@(Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | ? { $_.ExecutablePath -eq $env:NC_EXE -and $_.CommandLine -match ' mount ' }).Count";
+        let out = Command::new("powershell.exe").args(["-NoProfile", "-Command", script]).env("NC_EXE", rclone_exe()).creation_flags(0x0800_0000).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let mgr = Manager::new();
+    let p = Profile {
+        protocol: Protocol::WebDav,
+        host: "127.0.0.1".into(),
+        port: 8189,
+        user: "t".into(),
+        https: false,
+        drive: "T".into(),
+        ..Default::default()
+    };
+    creds::set(&creds::pw_key(&p.id), "testpw").unwrap();
+    mgr.sync_profiles(&[p.clone()]);
+    let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(secs), "시간 초과({what}): {:?}\n{}", mgr.status_of(&p.id), mgr.log.lock().unwrap().join("\n"));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("{what}: {:.1}s", t0.elapsed().as_secs_f32());
+    };
+    let connected = || mgr.status_of(&p.id).0 == Status::Connected;
+    let idle = || mgr.status_of(&p.id).0 == Status::Idle;
+
+    // 연결 → 바로 해제 → 다시 연결: 이전 시도의 rclone 이 남지 않는다
+    let mut srv = start();
+    mgr.connect(p.clone(), false);
+    std::thread::sleep(Duration::from_millis(300));
+    mgr.disconnect(&p.id);
+    assert!(idle());
+    mgr.connect(p.clone(), false);
+    wait("빠른 재연결", 40, &connected);
+    assert_eq!(mounts_running(), 1);
+
+    // 서버가 꺼진 동안 저장하고 강제로 해제
+    assert!(std::fs::read_dir("T:\\").is_ok()); // 폴더 목록을 읽어 둬야 서버가 꺼져도 새 파일을 만들 수 있다
+    drop(srv);
+    std::fs::write("T:\\one.bin", vec![1u8; 3_000_000]).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    mgr.disconnect(&p.id);
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(matches!(mgr.status_of(&p.id).0, Status::Closing(1)), "올라가지 않았으면 계속 기다린다: {:?}", mgr.status_of(&p.id));
+    mgr.force_disconnect(&p.id);
+    wait("강제 해제", 20, &idle);
+    assert_eq!(crate::cache::info(&p.id).dirty, 1);
+    assert!(mgr.take_alerts().iter().any(|a| a.contains("1개")), "남은 파일을 알려야 함");
+    assert!(!dir.join("one.bin").exists());
+    assert_eq!(mounts_running(), 0);
+
+    // 새로 실행한 것처럼 다시 연결하면 이어서 올라간다
+    srv = start();
+    mgr.connect(p.clone(), false);
+    wait("다시 연결", 40, &connected);
+    wait("이어서 업로드", 40, &|| std::fs::metadata(dir.join("one.bin")).is_ok_and(|m| m.len() == 3_000_000));
+    assert_eq!(std::fs::read_dir(config::cache_dir().join(&p.id).join("vfs")).unwrap().count(), 1, "캐시 폴더는 하나");
+
+    // 해제를 기다리는 동안 서버가 돌아오면 올린 뒤 스스로 끝난다
+    assert!(std::fs::read_dir("T:\\").is_ok()); // 폴더 목록을 읽어 둬야 서버가 꺼져도 새 파일을 만들 수 있다
+    drop(srv);
+    std::fs::write("T:\\two.bin", vec![2u8; 3_000_000]).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    mgr.begin_quit();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!mgr.quit_ready());
+    let _srv = start();
+    wait("업로드 후 종료 준비", 90, &|| mgr.quit_ready());
+    assert_eq!(std::fs::metadata(dir.join("two.bin")).unwrap().len(), 3_000_000);
+    assert_eq!(crate::cache::info(&p.id).dirty, 0);
+    creds::delete(&creds::pw_key(&p.id));
+}

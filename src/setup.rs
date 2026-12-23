@@ -154,12 +154,20 @@ fn verify_signature(path: &Path) -> Result<String, String> {
 fn run_msi(path: &Path, progress: &dyn Fn(&str)) -> Result<String, String> {
     progress("설치 파일 서명 확인 중...");
     let sig = verify_signature(path)?;
+    // 서명이 유효해도 다른 회사의 설치 파일이면 실행하지 않는다
+    if !sig.contains("Navimatics") {
+        return Err(format!("WinFsp 제작사(Navimatics)의 설치 파일이 아니어서 중단했습니다. ({sig})"));
+    }
     progress(&format!("WinFsp 설치 창이 열립니다. 관리자 권한 확인에서 '예'를 눌러 주세요. ({})", sig.replace("Valid|", "서명: ")));
     let st = Command::new(msiexec_exe())
         .arg("/i")
         .arg(path)
         .status()
         .map_err(|e| format!("설치 프로그램 실행 실패: {e}"))?;
+    // 1641/3010: 설치는 끝났고 다시 시작이 필요함
+    if matches!(st.code(), Some(1641 | 3010)) {
+        return Ok("WinFsp 설치 완료 - Windows를 다시 시작한 뒤 사용해 주세요.".into());
+    }
     if !st.success() {
         return Err("WinFsp 설치가 완료되지 않았습니다(취소되었거나 실패).".into());
     }
