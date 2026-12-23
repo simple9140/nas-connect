@@ -1,6 +1,6 @@
 //! 프로필 저장/불러오기 (profiles.json) 와 데이터 폴더 위치 결정.
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
@@ -232,31 +232,117 @@ pub fn cache_dir() -> PathBuf {
     d
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     data_dir().join("profiles.json")
 }
 
-pub fn load() -> Config {
-    let mut cfg: Config = std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default();
+/// 저장 중에 꺼져도 기존 파일이 깨지지 않도록 임시 파일에 다 쓴 뒤 한 번에 교체한다.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let replace = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        // OneDrive·백신이 파일을 잠깐 잡고 있을 수 있어 짧게 재시도
+        let mut left = 10;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Err(_) if left > 0 => {
+                    left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+    };
+    let res = replace();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// 읽지 못한 설정 파일을 덮어쓰지 않도록 `profiles.json.bak`(있으면 `.bak2`, `.bak3`…)으로 옮긴다.
+/// 원본이 없으면 None.
+pub fn set_aside(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let candidate = |n: u32| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(if n == 1 { ".bak".to_string() } else { format!(".bak{n}") });
+        PathBuf::from(name)
+    };
+    let backup = (1..).map(candidate).find(|p| !p.exists()).unwrap();
+    std::fs::rename(path, &backup)
+        .map_err(|e| format!("기존 설정 파일을 보관할 수 없어 저장하지 않았습니다 ({}): {e}", path.display()))?;
+    Ok(Some(backup))
+}
+
+/// 파일이 없으면 기본값. 있는데 읽지 못하면 오류(빈 설정으로 덮어쓰지 않도록 호출한 쪽에서 구분)
+pub fn load() -> Result<Config, String> {
+    load_from(&config_path())
+}
+
+fn load_from(path: &Path) -> Result<Config, String> {
+    let mut cfg: Config = match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("설정 파일 형식 오류 ({}): {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(e) => return Err(format!("설정 파일을 읽을 수 없습니다 ({}): {e}", path.display())),
+    };
     // 예전 설정 파일에 상한을 넘는 값이 있어도 상한으로 맞춘다
     for p in &mut cfg.profiles {
         p.cache_gb = p.cache_gb.clamp(1, MAX_CACHE_GB);
         p.disk_tb = if p.disk_tb.is_finite() { p.disk_tb.clamp(0.0, MAX_DISK_TB) } else { 0.0 };
     }
-    cfg
+    Ok(cfg)
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
     let s = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(config_path(), s).map_err(|e| format!("profiles.json 저장 실패: {e}"))
+    write_atomic(&config_path(), &s).map_err(|e| format!("profiles.json 저장 실패: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_and_keeps_original_on_failure() {
+        let dir = std::env::temp_dir().join(format!("nasconnect-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles");
+        write_atomic(&path, "처음").unwrap();
+        write_atomic(&path, "다음").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "다음");
+        // 다른 프로그램이 파일을 잡고 있어 교체하지 못하면 원본은 그대로, 임시 파일은 정리
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            assert!(write_atomic(&path, "실패").is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "다음");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_file_is_default_but_broken_file_is_error() {
+        let dir = std::env::temp_dir().join(format!("nasconnect-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        assert!(load_from(&path).unwrap().profiles.is_empty());
+        for broken in ["", "{\"profiles\": [", "\0\0\0\0"] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(load_from(&path).is_err(), "{broken:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn prof(name: &str, group: &str) -> Profile {
         let mut p = Profile::default();

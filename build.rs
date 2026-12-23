@@ -49,6 +49,8 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().unwrap());
         res.set("ProductName", "NASConnect");
+        res.set("CompanyName", "fox");
+        res.set("LegalCopyright", "Copyright (c) 2026 fox");
         res.set("FileDescription", "NASConnect - NAS 마운트 도구");
         // 시스템 DPI 인식: 모니터마다 배율이 달라도 경계를 넘을 때 창 크기 재계산이 없게 한다
         res.set_manifest(

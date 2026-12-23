@@ -65,6 +65,10 @@ pub struct App {
     drag: Option<DragItem>,
     cache_rows: Vec<(String, CacheInfo)>,
     confirm_clear: Option<(String, CacheInfo)>,
+    /// 설정 파일을 읽지 못함: 처음 저장할 때 원본을 보관해야 함
+    load_failed: bool,
+    /// 설정 파일 문제를 알리는 창의 내용
+    config_alert: Option<String>,
     ctx: egui::Context,
 }
 
@@ -121,7 +125,10 @@ pub fn setup_fonts(ctx: &egui::Context) {
 
 impl App {
     pub fn new(ctx: egui::Context, mgr: Arc<Manager>) -> Self {
-        let cfg = config::load();
+        let (cfg, load_err) = match config::load() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e)),
+        };
         mgr.sync_profiles(&cfg.profiles);
         let mut a = App {
             sel: if cfg.profiles.is_empty() { None } else { Some(0) },
@@ -145,6 +152,8 @@ impl App {
             drag: None,
             cache_rows: vec![],
             confirm_clear: None,
+            load_failed: load_err.is_some(),
+            config_alert: load_err.map(|e| format!("{e}\n\n원본 파일은 그대로 있습니다. 새로 저장하면 원본은 .bak 파일로 보관합니다.")),
             ctx,
         };
         a.probe();
@@ -171,10 +180,36 @@ impl App {
     }
 
     fn save(&mut self) {
-        if let Err(e) = config::save(&self.cfg) {
+        if let Err(e) = self.save_file() {
             self.notice = e;
         }
         self.mgr.sync_profiles(&self.cfg.profiles);
+    }
+
+    fn save_file(&mut self) -> Result<(), String> {
+        if self.load_failed {
+            // 읽지 못한 원본을 덮어쓰지 않도록 먼저 보관. 실패하면 저장하지 않음
+            let backup = config::set_aside(&config::config_path())?;
+            self.load_failed = false;
+            self.config_alert = backup.map(|b| format!("읽지 못한 기존 설정 파일을 보관했습니다.\n{}", b.display()));
+        }
+        config::save(&self.cfg)
+    }
+
+    fn ui_config_alert(&mut self, ctx: &egui::Context) {
+        let Some(msg) = self.config_alert.clone() else { return };
+        egui::Window::new("설정 파일 알림")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.label(msg);
+                ui.add_space(6.0);
+                if ui.button("확인").clicked() {
+                    self.config_alert = None;
+                }
+            });
     }
 
     /// 설정 팝업의 편집 내용을 실제 설정과 자격 증명 관리자에 반영
@@ -782,7 +817,7 @@ impl App {
                                         }
                                         if let (Status::Connected, Some(d)) = (&st, d) {
                                             if ui.button("탐색기에서 열기").clicked() {
-                                                let _ = std::process::Command::new("explorer.exe").arg(format!("{d}:\\")).spawn();
+                                                let _ = std::process::Command::new(setup::explorer_exe()).arg(format!("{d}:\\")).spawn();
                                             }
                                         }
                                     });
@@ -1085,13 +1120,15 @@ impl eframe::App for App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("NASConnect v{}", env!("CARGO_PKG_VERSION"))).weak());
+                    ui.label(RichText::new(concat!("NASConnect v", env!("CARGO_PKG_VERSION"), " · fox")).weak());
                 });
             });
             ui.add_space(3.0);
         });
 
-        let modal_open = self.show_settings;
+        self.ui_config_alert(&ctx);
+
+        let modal_open = self.show_settings || self.config_alert.is_some();
         let mut actions = ListActions::default();
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_enabled_ui(!modal_open, |ui| {
@@ -1195,7 +1232,7 @@ impl eframe::App for App {
                         self.mgr.log.lock().unwrap().clear();
                     }
                     if ui.button("로그 폴더 열기").clicked() {
-                        let _ = std::process::Command::new("explorer.exe").arg(config::logs_dir()).spawn();
+                        let _ = std::process::Command::new(setup::explorer_exe()).arg(config::logs_dir()).spawn();
                     }
                 });
                 egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
@@ -1240,6 +1277,39 @@ mod tests {
     /// 환경 변수(데이터 폴더)를 바꾸는 테스트들이 동시에 돌지 않도록 한다
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// 화면 없이 한 프레임을 그린다. 텍스처는 올릴 곳이 없으므로 버린다(비우지 않으면 디버그 빌드에서 패닉).
+    fn draw(ctx: &egui::Context, f: impl FnMut(&mut egui::Ui)) {
+        ctx.run_ui(egui::RawInput::default(), f).textures_delta.clear();
+    }
+
+    #[test]
+    fn broken_config_is_reported_and_kept_on_save() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("nc_ui_test4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", base.join("local"));
+            std::env::set_var("NASCONNECT_DATA_DIR", &data);
+        }
+        let broken = "{\"profiles\": [ 깨짐";
+        std::fs::write(data.join("profiles.json"), broken).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone(), Manager::new());
+        assert!(app.load_failed && app.config_alert.is_some());
+        draw(&ctx, |ui| app.ui_config_alert(ui.ctx()));
+        assert_eq!(std::fs::read_to_string(data.join("profiles.json")).unwrap(), broken, "저장 전에는 원본 그대로");
+
+        app.cfg.profiles.push(Profile::default());
+        app.save();
+        app.save(); // 두 번째 저장은 백업을 또 만들지 않는다
+        assert_eq!(std::fs::read_to_string(data.join("profiles.json.bak")).unwrap(), broken);
+        assert!(!data.join("profiles.json.bak2").exists());
+        assert_eq!(config::load().unwrap().profiles.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn cache_window_lists_rows_and_clear_works_headless() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1268,7 +1338,7 @@ mod tests {
         assert!(clean.1.bytes >= 1024 * 1024 && clean.1.dirty == 0);
         // 프레임을 실제로 그려 본다(패닉 없이 그려져야 함). 고아 캐시이므로 비우기 버튼은 활성 상태
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_cache_window(ui.ctx()));
+            draw(&ctx, |ui| app.ui_cache_window(ui.ctx()));
         }
         assert!(!App::is_locked(&Status::Idle) && !App::is_locked(&Status::Error("x".into())));
         assert!(App::is_locked(&Status::Connected) && App::is_locked(&Status::Retrying(1)) && App::is_locked(&Status::Closing(2)) && App::is_locked(&Status::Connecting));
@@ -1324,7 +1394,7 @@ mod tests {
         app.cfg.profiles[2].group = "회사".into();
         app.cfg.collapsed_groups = vec!["집".into()];
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw(&ctx, |ui| {
                 let _ = app.ui_profiles(ui);
             });
         }
@@ -1340,7 +1410,7 @@ mod tests {
         // 중복 J 상태의 설정 폼을 그려도 패닉이 없어야 한다
         for _ in 0..2 {
             app.draft = Some(Draft::new(app.cfg.profiles[0].clone(), false));
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw(&ctx, |ui| {
                 app.ui_form(ui);
                 app.ui_form_buttons(ui);
             });
@@ -1376,7 +1446,7 @@ mod tests {
         assert_eq!(app.cfg.profiles.len(), 1);
         assert_eq!(app.cfg.profiles[0].name, "새것");
         assert!(!app.show_settings && app.draft.is_none());
-        assert!(config::load().profiles.iter().any(|q| q.name == "새것"), "profiles.json 에 저장");
+        assert!(config::load().unwrap().profiles.iter().any(|q| q.name == "새것"), "profiles.json 에 저장");
 
         // 기존 프로필: 고치기만 하면 반영되지 않고, 변경 여부가 감지된다
         let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
@@ -1387,7 +1457,7 @@ mod tests {
         assert_eq!(app.cfg.profiles[0].name, "새것", "적용 전에는 실제 설정이 그대로");
         app.discard_draft();
         assert_eq!(app.cfg.profiles[0].name, "새것");
-        assert_eq!(config::load().profiles[0].name, "새것");
+        assert_eq!(config::load().unwrap().profiles[0].name, "새것");
 
         // 기존 프로필: [적용]하면 바뀐다(같은 id 로 교체)
         let mut d = Draft::new(app.cfg.profiles[0].clone(), false);
@@ -1395,7 +1465,7 @@ mod tests {
         app.draft = Some(d);
         app.apply_draft();
         assert_eq!(app.cfg.profiles.len(), 1);
-        assert_eq!(config::load().profiles[0].name, "바꿈");
+        assert_eq!(config::load().unwrap().profiles[0].name, "바꿈");
 
         // 비밀번호/키 암호를 입력만 해도 '변경 있음'
         let mut d = Draft::new(app.cfg.profiles[0].clone(), false);

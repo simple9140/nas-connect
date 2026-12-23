@@ -583,7 +583,7 @@ impl Manager {
         if rc_port == 0 {
             return Err("로컬 포트를 확보하지 못했습니다.".into());
         }
-        let rc_pass = random_secret();
+        let rc_pass = random_secret()?;
         cmd.env("RCLONE_RC_ADDR", format!("127.0.0.1:{rc_port}"));
         cmd.env("RCLONE_RC_USER", "nasconnect");
         cmd.env("RCLONE_RC_PASS", &rc_pass);
@@ -803,12 +803,13 @@ fn disk_size_arg(p: &Profile) -> Option<String> {
     (gb > 0).then(|| format!("{gb}G"))
 }
 
-fn random_secret() -> String {
-    use sha2::{Digest, Sha256};
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let a = &n as *const _ as usize;
-    let h = Sha256::digest(format!("{n}-{}-{a}-{:?}", std::process::id(), std::thread::current().id()));
-    h.iter().take(16).map(|b| format!("{b:02x}")).collect()
+fn random_secret() -> Result<String, String> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    let mut b = [0u8; 16];
+    unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .map_err(|e| format!("난수 생성 실패: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 fn rc_post(port: u16, pass: &str, path: &str) -> Option<String> {
@@ -893,6 +894,13 @@ fn smb_disconnect(drive: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_secret_is_32_hex_and_unique() {
+        let v: std::collections::HashSet<String> = (0..100).map(|_| random_secret().unwrap()).collect();
+        assert_eq!(v.len(), 100);
+        assert!(v.iter().all(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    }
 
     #[test]
     fn friendly_errors_are_korean() {

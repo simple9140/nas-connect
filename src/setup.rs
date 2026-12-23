@@ -6,9 +6,30 @@ use std::io::{Cursor, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UA: &str = "NASConnect";
+
+/// Windows 기본 프로그램은 전체 경로로 실행한다. 이름만 쓰면 exe와 같은 폴더의 가짜 파일이 실행될 수 있다.
+fn windows_dir() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() { PathBuf::from(r"C:\Windows") } else { PathBuf::from(String::from_utf16_lossy(&buf[..n])) }
+}
+fn powershell_exe() -> PathBuf {
+    windows_dir().join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+fn msiexec_exe() -> PathBuf {
+    windows_dir().join(r"System32\msiexec.exe")
+}
+/// Windows 선택적 기능(OpenSSH 클라이언트). 설치돼 있지 않으면 없는 파일일 수 있다.
+pub fn keyscan_exe() -> PathBuf {
+    windows_dir().join(r"System32\OpenSSH\ssh-keyscan.exe")
+}
+pub fn explorer_exe() -> PathBuf {
+    windows_dir().join("explorer.exe")
+}
 
 pub fn winfsp_installed() -> bool {
     ["ProgramFiles(x86)", "ProgramFiles"].iter().any(|k| {
@@ -120,7 +141,7 @@ pub fn install_winfsp(progress: &dyn Fn(&str)) -> Result<String, String> {
 
 fn verify_signature(path: &Path) -> Result<String, String> {
     let script = "$s = Get-AuthenticodeSignature -LiteralPath $env:NC_FILE; \"$($s.Status)|$($s.SignerCertificate.Subject)\"";
-    let out = Command::new("powershell.exe")
+    let out = Command::new(powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("NC_FILE", path)
         .creation_flags(CREATE_NO_WINDOW)
@@ -134,7 +155,7 @@ fn run_msi(path: &Path, progress: &dyn Fn(&str)) -> Result<String, String> {
     progress("설치 파일 서명 확인 중...");
     let sig = verify_signature(path)?;
     progress(&format!("WinFsp 설치 창이 열립니다. 관리자 권한 확인에서 '예'를 눌러 주세요. ({})", sig.replace("Valid|", "서명: ")));
-    let st = Command::new("msiexec.exe")
+    let st = Command::new(msiexec_exe())
         .arg("/i")
         .arg(path)
         .status()
@@ -164,5 +185,17 @@ pub fn install_from_file(path: &Path, progress: &dyn Fn(&str)) -> Result<String,
             }
         }
         _ => Err("rclone.exe, rclone zip, 또는 WinFsp .msi 파일을 선택해 주세요.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_programs_use_full_path() {
+        for p in [powershell_exe(), msiexec_exe(), explorer_exe()] {
+            assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+        }
     }
 }

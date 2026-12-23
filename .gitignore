@@ -2,5 +2,7 @@
 /tools
 /logs
 profiles.json
+profiles.json.bak*
+profiles.json.tmp
 known_hosts
 *.exe

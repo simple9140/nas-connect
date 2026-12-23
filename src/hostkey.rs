@@ -26,12 +26,6 @@ pub enum HostKeyState {
     Changed,
 }
 
-fn keyscan_exe() -> PathBuf {
-    let win = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let p = win.join(r"System32\OpenSSH\ssh-keyscan.exe");
-    if p.exists() { p } else { PathBuf::from("ssh-keyscan.exe") }
-}
-
 fn fingerprint(blob_b64: &str) -> String {
     let raw = base64::engine::general_purpose::STANDARD.decode(blob_b64).unwrap_or_default();
     let h = Sha256::digest(&raw);
@@ -39,7 +33,7 @@ fn fingerprint(blob_b64: &str) -> String {
 }
 
 fn scan(host: &str, port: u16) -> Result<Vec<ScannedKey>, String> {
-    let out = Command::new(keyscan_exe())
+    let out = Command::new(crate::setup::keyscan_exe())
         .args(["-T", "8", "-t", "ed25519,ecdsa,rsa", "-p", &port.to_string(), host])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
